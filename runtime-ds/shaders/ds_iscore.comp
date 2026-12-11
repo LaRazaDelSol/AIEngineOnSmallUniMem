@@ -1,0 +1,32 @@
+#version 460
+// S36 DS indexer scores, one query (decode), model.py Indexer numerics:
+//   d_h = bf16(q_h . k_t)   (einsum of bf16 tensors -> bf16), r_h = relu(d_h), m_h = bf16(r_h * w_h)   (bf16 * bf16)
+//   score_t = bf16(sum_h m_h)                                                                          (bf16 sum)
+// q: 32 heads x 128 (bf16-valued, FP4-rounded), k: index-key cache rows of 128, w: 32 bf16 weights (already scaled).
+// Grid ceil(clen / 64), 64 threads; one position per thread.
+#include "ds_exl3.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant) uniform PC { uint64_t q; uint64_t k; uint64_t w; uint64_t outp; uint clen; uint pad; uint64_t ctab; uint ostride; uint pad2; } pc;
+// S36 batch: token = gl_WorkGroupID.y (q + y*4096, w + y*32, out + y*ostride floats); clen = ctab[y] when ctab != 0
+shared float qs[4096];
+shared float ws[32];
+
+void main() {
+    const uint i = gl_LocalInvocationID.x, t = gl_WorkGroupID.x * 64u + i, ty = gl_WorkGroupID.y;
+    const uint clen = pc.ctab != 0ul ? U32(pc.ctab).v[ty] : pc.clen;
+    if (gl_WorkGroupID.x * 64u >= clen) return;
+    for (uint d = i; d < 4096u; d += 64u) qs[d] = F32(pc.q + uint64_t(ty) * 4096ul * 4ul).v[d];
+    if (i < 32u) ws[i] = F32(pc.w + uint64_t(ty) * 128ul).v[i];
+    barrier();
+    if (t >= clen) return;
+    float kr[128];
+    F32 kp = F32(pc.k + uint64_t(t) * 512ul);
+    for (uint d = 0u; d < 128u; ++d) kr[d] = kp.v[d];
+    float acc = 0.0;
+    for (uint h = 0u; h < 32u; ++h) {
+        float dt = 0.0;
+        for (uint d = 0u; d < 128u; ++d) dt += qs[h * 128u + d] * kr[d];
+        acc += bf16r(max(bf16r(dt), 0.0) * ws[h]);
+    }
+    F32(pc.outp + uint64_t(ty) * pc.ostride * 4ul).v[t] = bf16r(acc);
+}

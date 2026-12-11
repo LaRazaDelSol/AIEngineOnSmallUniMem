@@ -1,0 +1,198 @@
+#version 460
+// 2026-11-18: exl3_xmvl.comp with the inner GEMM in packed fp16 (v_pk_fma_f16: 2 FMAs per instruction, GFX1013 has no
+// dot2) and half the LDS bytes. Same tiling as exl3_xmvl (128 threads own one entry of <= PT pairs x BN = 128 columns;
+// per BK-row step the 4 waves decode the step's trellis tiles once into LDS, the pairs' x rows are staged transposed,
+// each thread accumulates a PP pair x 8 column tile). Differences (numerics, not bit-identical; KL-gated):
+//  - LDS weights = fp16 (s - 510): the trellis value 1024 + s minus 1534, exact in fp16 (|s - 510| <= 510)
+//  - LDS x = fp16 (x / 256): sums of BK = 32 products stay below 64 |x| (fp16 max 65504 -> |x| < 1023)
+//  - each step's BK products accumulate in fp16 (16 half2 FMAs per pair), then add into fp32 accumulators
+//  - output = K_INV * (256 acc + 1534 sum(x)) + K_BIAS * sum(x); sum(x) in fp32 from the unscaled x as exl3_xmvl
+// Entry e (16 bytes): slot | n | p0: pairs plist[p0 .. p0 + n). Grid (N / 128, matrices, entries).
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "exl3_common.glsl"
+#ifdef XL_T84
+// 2026-11-18 XL_T84: 256 threads x PT 64 pairs, thread tile 8 pairs x 4 columns (acc + ah = 64 VGPRs, was 128): aims at
+// <= 128 VGPRs = two 8-wave workgroups per CU (window 31: XL_W8 at one 8-wave WG per CU was barrier-bound); each wave
+// decodes one column tile per k tile (as XL_W8).
+#endif
+#ifdef XL_W8
+// 2026-11-18 XL_W8: 256 threads x PT 128 pairs (8 waves, each decodes ONE column tile per k tile: the decode per
+// thread halves, A[] halves); pair groups 16 x column groups 16. Entries of up to 128 pairs (engine --xl128).
+#undef PT
+#define PT 128
+#endif
+#ifndef PT
+#define PT 64
+#endif
+#ifndef BKS
+#define BKS 32
+#endif
+#if defined(XL_T84)
+const uint NT = 256u, PGN = 8u, CPW = 1u, CW = 4u;   // CW: columns per thread
+#define XL_NT 256
+#elif defined(XL_W8)
+const uint NT = 256u, PGN = 16u, CPW = 1u, CW = 8u;
+#define XL_NT 256
+#else
+const uint NT = 128u, PGN = 8u, CPW = 2u, CW = 8u;   // threads, pair groups, column tiles decoded per wave per k tile
+#define XL_NT 128
+#endif
+const uint PP = PT / PGN;          // pairs per thread (PGN pair groups x 16 column groups)
+const uint BN = 128u, BK = BKS, KTS = BK / 16u;
+const uint WH2 = BN / 2u + 4u;     // Wh2 row stride in half2 (+ 16 B: rows land on different banks)
+const uint XH2 = PT / 2u + 4u;     // Xh2 row stride in half2
+const uint SKN = BK * PT / NT;     // x floats per staging thread per step
+const uint TPW = CPW * KTS;        // trellis tiles decoded per wave per step (column tiles wv (and wv + 4))
+#ifdef PK2RL
+// pk2rL slots: raw values |v| < 4, zero-mean (no offset); x / 2 keeps the fp16 headroom of the mul1 path (BK products
+// < 64 |x|) without pushing small activations into fp16 subnormals
+const float XSCALE = 0.5;
+const float WOFF = 0.0;
+#else
+const float XSCALE = 0.00390625;   // 1 / 256
+const float WOFF = 1534.0;
+#endif
+layout(local_size_x = XL_NT) in;
+layout(push_constant) uniform PC {
+    uint64_t ents; uint64_t xin; uint64_t out_addr; uint64_t plist;
+    uint kt; uint nt; uint tr_off0; uint tr_off1; uint xs_m; uint os_m; uint xstride; uint ostride;
+} pc;
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Ent { uint64_t slot; uint n; uint p0; };
+#ifdef XL16_OLD
+shared f16vec2 Wh2[BK * WH2];
+shared f16vec2 Xh2[BK * XH2];
+#else
+// 2026-11-18 k-pair layout: one half2 = rows (k, k + 1) of one column / one pair, so the decode and x staging write
+// whole 32-bit words (old: ds_write_b16 into .x / .y behind an exec branch per write = ~1450 non-FMA instructions per
+// 992 v_pk_fma_f16 in a step) and the inner loop needs no splat: ah = (even-k, odd-k) partial sums, folded at the step end.
+const uint WK = BN + 4u;           // Wk row stride (half2): 528 B
+const uint XK = PT + 4u;           // Xk row stride (half2)
+shared f16vec2 Wk[(BK / 2u) * WK];
+shared f16vec2 Xk[(BK / 2u) * XK];
+#endif
+shared float Sp[NT];
+
+#ifdef XL16_OLD
+void wput(uint r, uint c, float v) {
+    const float16_t h = float16_t(v - WOFF);
+    if ((c & 1u) == 0u) Wh2[r * WH2 + (c >> 1u)].x = h; else Wh2[r * WH2 + (c >> 1u)].y = h;
+}
+void xput(uint r, uint p, float v) {
+    const float16_t h = float16_t(v * XSCALE);
+    if ((p & 1u) == 0u) Xh2[r * XH2 + (p >> 1u)].x = h; else Xh2[r * XH2 + (p >> 1u)].y = h;
+}
+#endif
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x, lane = tid & 31u, wv = tid >> 5u;
+    const uint nb = gl_WorkGroupID.x, m = gl_WorkGroupID.y;
+    Ent en = Ent(pc.ents + uint64_t(gl_WorkGroupID.z) * 16ul);
+    const uint64_t sa = en.slot;
+    if (sa == 0ul) return;
+    const uint n = min(en.n, PT), p0 = en.p0;
+    const GeomS q = tile_geom_s(lane);
+    const uint64_t tstride = uint64_t(pc.nt) * TW * 4u;
+    uint64_t tile = sa + uint64_t(m == 0u ? pc.tr_off0 : pc.tr_off1) + uint64_t(nb * 8u + wv) * TW * 4u;
+    const uint64_t t4 = 4ul * TW * 4u;   // column tile wv + 4
+    const uint r0 = (lane & 3u) * 2u, c0 = wv * 16u + (lane >> 2u);
+    const uint sp = tid % PT, sk = (tid / PT) * SKN;
+    const bool sok = sp < n;
+    uint64_t xp = 0ul;
+    if (sok) xp = pc.xin + uint64_t(U32(pc.plist).v[p0 + sp]) * uint64_t(pc.xstride) + uint64_t((m * pc.xs_m + sk) * 4u);
+    const uint pg = tid % PGN, cg = tid / PGN;
+    float acc[PP][CW];
+    [[unroll]] for (uint i = 0u; i < PP; ++i) [[unroll]] for (uint j = 0u; j < CW; ++j) acc[i][j] = 0.0;
+    float sx = 0.0;
+    const uint ns = pc.kt / KTS;
+    TWords A[TPW];
+    [[unroll]] for (uint kk = 0u; kk < KTS; ++kk) [[unroll]] for (uint cc = 0u; cc < CPW; ++cc)
+        A[CPW * kk + cc] = tile_load_s(tile + uint64_t(kk) * tstride + uint64_t(cc) * t4, q);
+    vec2 xr[SKN / 2u];
+    [[unroll]] for (uint i = 0u; i < SKN / 2u; ++i) xr[i] = sok ? V2(xp + uint64_t(8u * i)).v[0] : vec2(0.0);
+    for (uint s = 0u; s < ns; ++s) {
+        barrier();
+        [[unroll]] for (uint j = 0u; j < TPW; ++j) {
+            float d[8];
+            tile_dec_s(A[j], q, d);
+            const uint rb = (j / CPW) * 16u + r0, c = c0 + (j % CPW) * 64u;
+#ifdef XL16_OLD
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                const uint r = rb + (i & 1u) + (i >> 1u) * 8u;
+                wput(r, c, d[i]);
+                wput(r, c + 8u, d[i + 4u]);
+            }
+#else
+            const uint wb = (rb >> 1u) * WK + c;   // d[0, 1] = rows rb, rb + 1; d[2, 3] = rb + 8, + 9; d[4..7] = column c + 8
+            Wk[wb] = f16vec2(vec2(d[0], d[1]) - WOFF);
+            Wk[wb + 4u * WK] = f16vec2(vec2(d[2], d[3]) - WOFF);
+            Wk[wb + 8u] = f16vec2(vec2(d[4], d[5]) - WOFF);
+            Wk[wb + 4u * WK + 8u] = f16vec2(vec2(d[6], d[7]) - WOFF);
+#endif
+        }
+        [[unroll]] for (uint i = 0u; i < SKN / 2u; ++i) {
+#ifdef XL16_OLD
+            const uint r = sk + 2u * i;
+            xput(r, sp, xr[i].x);
+            xput(r + 1u, sp, xr[i].y);
+#else
+            Xk[((sk >> 1u) + i) * XK + sp] = f16vec2(xr[i] * XSCALE);
+#endif
+            sx += xr[i].x + xr[i].y;
+        }
+        barrier();
+        if (s + 1u < ns) {
+            tile += uint64_t(KTS) * tstride;
+            [[unroll]] for (uint kk = 0u; kk < KTS; ++kk) [[unroll]] for (uint cc = 0u; cc < CPW; ++cc)
+                A[CPW * kk + cc] = tile_load_s(tile + uint64_t(kk) * tstride + uint64_t(cc) * t4, q);
+            xp += uint64_t(BK * 4u);
+            [[unroll]] for (uint i = 0u; i < SKN / 2u; ++i) xr[i] = sok ? V2(xp + uint64_t(8u * i)).v[0] : vec2(0.0);
+        }
+#ifdef XL16_OLD
+        f16vec2 ah[PP][4];   // this step's partial sums: pair i, columns (2jj, 2jj + 1)
+        [[unroll]] for (uint i = 0u; i < PP; ++i) [[unroll]] for (uint jj = 0u; jj < 4u; ++jj) ah[i][jj] = f16vec2(0.0);
+        [[unroll]] for (uint k = 0u; k < BK; ++k) {
+            f16vec2 w2[4], x2[PP / 2u];
+            [[unroll]] for (uint jj = 0u; jj < 4u; ++jj) w2[jj] = Wh2[k * WH2 + cg * 4u + jj];
+            [[unroll]] for (uint i2 = 0u; i2 < PP / 2u; ++i2) x2[i2] = Xh2[k * XH2 + pg * (PP / 2u) + i2];
+            [[unroll]] for (uint i = 0u; i < PP; ++i) {
+                const float16_t xi = (i & 1u) == 0u ? x2[i >> 1u].x : x2[i >> 1u].y;
+                [[unroll]] for (uint jj = 0u; jj < 4u; ++jj) ah[i][jj] = fma(w2[jj], f16vec2(xi), ah[i][jj]);
+            }
+        }
+        [[unroll]] for (uint i = 0u; i < PP; ++i) [[unroll]] for (uint jj = 0u; jj < 4u; ++jj) {
+            acc[i][2u * jj] += float(ah[i][jj].x);
+            acc[i][2u * jj + 1u] += float(ah[i][jj].y);
+        }
+#else
+        f16vec2 ah[PP][CW];   // this step's partial sums: pair i, column j, (even k, odd k)
+        [[unroll]] for (uint i = 0u; i < PP; ++i) [[unroll]] for (uint j = 0u; j < CW; ++j) ah[i][j] = f16vec2(0.0);
+        [[unroll]] for (uint kp = 0u; kp < BK / 2u; ++kp) {
+            f16vec2 w2[CW], x2[PP];
+            [[unroll]] for (uint j = 0u; j < CW; ++j) w2[j] = Wk[kp * WK + cg * CW + j];
+            [[unroll]] for (uint i = 0u; i < PP; ++i) x2[i] = Xk[kp * XK + pg * PP + i];
+            [[unroll]] for (uint i = 0u; i < PP; ++i) [[unroll]] for (uint j = 0u; j < CW; ++j) ah[i][j] = fma(w2[j], x2[i], ah[i][j]);
+        }
+        [[unroll]] for (uint i = 0u; i < PP; ++i) [[unroll]] for (uint j = 0u; j < CW; ++j)
+            acc[i][j] = acc[i][j] + float(ah[i][j].x) + float(ah[i][j].y);
+#endif
+    }
+    barrier();
+    Sp[tid] = sx;
+    barrier();
+    float sxp[PP];
+    [[unroll]] for (uint i = 0u; i < PP; ++i) {
+        const uint p = pg * PP + i;
+        float t = 0.0;
+        [[unroll]] for (uint j = 0u; j < NT / PT; ++j) t += Sp[p + j * PT];
+        sxp[i] = t;
+    }
+    [[unroll]] for (uint i = 0u; i < PP; ++i) {
+        const uint p = pg * PP + i;
+        if (p < n) {
+            const float bias = (K_INV * WOFF + K_BIAS) * sxp[i];
+            const float sc = K_INV / XSCALE;
+            const uint64_t o = pc.out_addr + uint64_t(U32(pc.plist).v[p0 + p]) * uint64_t(pc.ostride) + uint64_t((m * pc.os_m + nb * BN + cg * CW) * 4u);
+            [[unroll]] for (uint j = 0u; j < CW; ++j) F32(o).v[j] = sc * acc[i][j] + bias;
+        }
+    }
+}

@@ -1,0 +1,20 @@
+#version 460
+// S36 DS routed-expert combine: out[n] = sum_e bf16(H128(yd[e])[n] * svh_w2[e][n]) in f32 (each expert's w2 output is
+// bf16; the routing weight was applied before w2, model.py Expert). Grid (40), 128 threads. yd layout [e][5120].
+#include "ds_exl3.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC { uint64_t yd; uint64_t slots; uint64_t wt; uint64_t out_addr; uint nexp; } pc;
+shared float sh[128];
+
+void main() {
+    const uint i = gl_LocalInvocationID.x, n = gl_WorkGroupID.x * 128u + i;
+    float acc = 0.0;
+    for (uint e = 0u; e < pc.nexp; ++e) {
+        const uint64_t sa = U64(pc.slots).v[e];
+        float v = F32(pc.yd).v[e * DS_HID + n];
+        DS_HAD128(v, sh, i)
+        if (sa != 0ul) acc += bf16r(v * RSQRT128 * float(H16(sa + DS_W2_SVH).v[n]));
+        barrier();
+    }
+    F32(pc.out_addr).v[n] = acc;
+}

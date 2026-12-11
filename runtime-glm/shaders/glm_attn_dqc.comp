@@ -1,0 +1,26 @@
+#version 460
+// glm_attn_dqc.comp (2026-11-18) -- combine of glm_attn_dq's row splits (flash-decoding): per head, M = max_s m_s
+// (log2 units), o = sum_s 2^(m_s - M) o_s / sum_s 2^(m_s - M) l_s, stored bf16-rounded like glm_attn. Empty splits
+// carry m = -inf (weight 0). Grid (64 heads), 256 threads (dims 2t, 2t + 1). Push constants = glm_attn's (sink =
+// partials, outp = output, pad = S).
+#include "ds_exl3.glsl"   // F32 / U32 / bf16r
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint64_t q; uint64_t ring; uint64_t ckv; uint64_t idx; uint64_t sink; uint64_t outp;
+                                   uint nidx; float scale; uint64_t chunk; uint64_t ntab; uint istride; uint pad; } pc;
+void main() {
+    const uint t = gl_LocalInvocationID.x, h = gl_WorkGroupID.x, S = pc.pad;
+    float M = -1.0 / 0.0;
+    for (uint s = 0u; s < S; ++s) M = max(M, F32(pc.sink + uint64_t((s * 64u + h) * 516u) * 4ul).v[512]);
+    float l = 0.0, o0 = 0.0, o1 = 0.0;
+    for (uint s = 0u; s < S; ++s) {
+        const uint64_t P = pc.sink + uint64_t((s * 64u + h) * 516u) * 4ul;
+        const float ms = F32(P).v[512];
+        if (ms == -1.0 / 0.0) continue;
+        const float c = exp2(ms - M);
+        l += c * F32(P).v[513];
+        o0 += c * F32(P).v[2u * t];
+        o1 += c * F32(P).v[2u * t + 1u];
+    }
+    F32(pc.outp).v[h * 512u + 2u * t] = bf16r(o0 / l);
+    F32(pc.outp).v[h * 512u + 2u * t + 1u] = bf16r(o1 / l);
+}

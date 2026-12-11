@@ -1,0 +1,81 @@
+#version 460
+// S36 DS sparse attention, one query (decode), kernel.py sparse_attn semantics: the index list is walked in 64-entry
+// blocks in its given order (window ring oldest-first, then compressed positions), invalid (-1) entries score -inf with a
+// zero row; online softmax in f32, exp values cast to bf16 for P.V, running sum over the f32 values; the per-head sink
+// adds exp(sink - max) to the denominator only. q and kv are bf16-valued f32; one KV head (MQA, K == V).
+// idx entry: bit 31 set = invalid, bit 30 = compressed source (row in ckv), else row in the window ring.
+// v2 (S36 speed): 256 threads per head. Scores: 4 lanes per key (128 dims each, shuffle-reduced). P.V: each thread owns
+// output dims 2t, 2t+1 (coalesced row reads). Grid (64 heads).
+#include "ds_exl3.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint64_t q; uint64_t ring; uint64_t ckv; uint64_t idx; uint64_t sink; uint64_t outp;
+                                   uint nidx; float scale; uint64_t chunk; uint64_t ntab; uint istride; uint pad; } pc;
+// S36 batch: token = gl_WorkGroupID.y; q/out + y*32768 floats; index list at idx + y*istride entries, its length
+// ntab[y] (ntab == 0: pc.nidx for every token); entry bit 29 = row of the chunk KV buffer (`chunk`)
+shared float qs[512];
+shared float sc[64];
+shared float ps[64];
+shared uint rows[64];
+shared float red[8];
+
+uint64_t row_addr(uint id) {
+    const uint64_t b = (id & 0x40000000u) != 0u ? pc.ckv : (id & 0x20000000u) != 0u ? pc.chunk : pc.ring;
+    return b + uint64_t(id & 0x1FFFFFFFu) * 2048ul;
+}
+
+void main() {
+    const uint t = gl_LocalInvocationID.x, h = gl_WorkGroupID.x, ty = gl_WorkGroupID.y;
+    const uint64_t Q = pc.q + uint64_t(ty) * 32768ul * 4ul, O = pc.outp + uint64_t(ty) * 32768ul * 4ul;
+    const uint64_t IX = pc.idx + uint64_t(ty) * pc.istride * 4ul;
+    const uint nidx = pc.ntab != 0ul ? U32(pc.ntab).v[ty] : pc.nidx;
+    qs[t] = F32(Q).v[h * 512u + t];
+    qs[t + 256u] = F32(Q).v[h * 512u + t + 256u];
+    float acc0 = 0.0, acc1 = 0.0;
+    float smax = -1e30, ssum = 0.0;
+    barrier();
+    const uint j = t >> 2, part = t & 3u;
+    for (uint b0 = 0u; b0 < nidx; b0 += 64u) {
+        // ---- scores of the block's 64 entries
+        const uint e = b0 + j;
+        const uint id = e < nidx ? U32(IX).v[e] : 0x80000000u;
+        const bool valid = (id & 0x80000000u) == 0u;
+        float dsum = 0.0;
+        if (valid) {
+            F32 r = F32(row_addr(id) + uint64_t(part * 128u) * 4ul);
+            for (uint d = 0u; d < 128u; ++d) dsum += qs[part * 128u + d] * r.v[d];
+        }
+        dsum += subgroupShuffleXor(dsum, 1u);
+        dsum += subgroupShuffleXor(dsum, 2u);
+        if (part == 0u) { sc[j] = valid ? dsum * pc.scale : -1.0 / 0.0; rows[j] = valid ? id : 0x80000000u; }
+        barrier();
+        // ---- block max (64 values: threads 0..63)
+        float m = t < 64u ? sc[t] : -1.0 / 0.0;
+        m = subgroupMax(m);
+        if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = m;
+        barrier();
+        const float nmax = max(smax, max(red[0], red[1]));
+        const float scl = exp(smax - nmax);
+        float p = 0.0;
+        if (t < 64u) { p = exp(sc[t] - nmax); ps[t] = bf16r(p); }
+        barrier();
+        float bs = subgroupAdd(p);
+        if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = bs;
+        barrier();
+        ssum = ssum * scl + (red[0] + red[1]);
+        smax = nmax;
+        acc0 *= scl; acc1 *= scl;
+        // ---- P.V: dims 2t, 2t+1
+        const uint nb = min(64u, nidx - b0);
+        for (uint k = 0u; k < nb; ++k) {
+            const uint rid = rows[k];
+            if ((rid & 0x80000000u) != 0u) continue;
+            const vec2 v = V2(row_addr(rid)).v[t];
+            acc0 += ps[k] * v.x;
+            acc1 += ps[k] * v.y;
+        }
+        barrier();
+    }
+    ssum += exp(F32(pc.sink).v[h] - smax);
+    F32(O).v[h * 512u + 2u * t] = bf16r(acc0 / ssum);
+    F32(O).v[h * 512u + 2u * t + 1u] = bf16r(acc1 / ssum);
+}

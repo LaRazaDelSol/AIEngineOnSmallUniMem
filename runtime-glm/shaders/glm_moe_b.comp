@@ -1,0 +1,75 @@
+#version 460
+// GLM batched (multi-token) routed-expert helpers around exl3_xmvl (fork of ds_moe_b.comp). A pair q = (token, expert):
+//   Pair (16 B): slot (expert slot address) | token | weight (final routing weight: sigmoid, normalized, x 2.5)
+//  OP 0 had_in  grid (32, 2, npairs): xt[q][m][n] = H128(x[token][n] * suh_m)/sqrt(128), m = gate / up
+//  OP 1 act     grid (16, npairs):    hd[q][n] = H128(bf16(silu(min(g,10)) * clamp(u,-10,10)) * suh_down)  (glm_act.comp
+//                                      numerics: no activation quant, the weight is NOT applied here)
+//  OP 2 combine grid (32, entries):   out[t][n] = out[t][n] + ... (sequential) over over the entry's pairs of bf16(wt * bf16(H128(yd[q])[n] * svh_down))
+//                                      entry (48 B): token | n | q[8]  (GLM top-8: one entry per token, no write race)
+#include "glm_exl3.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC { uint64_t a; uint64_t b; uint64_t c; uint64_t pairs; uint64_t toks; uint op; uint pad; } pc;
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Pair { uint64_t slot; uint token; float wt; };
+shared float sg[128], su[128];
+float bf16r(float x) { uint u = floatBitsToUint(x); u += 0x7FFFu + ((u >> 16) & 1u); return uintBitsToFloat(u & 0xFFFF0000u); }
+#define HAD128(v, sh, i)                                            \
+    sh[i] = v;                                                      \
+    barrier();                                                      \
+    [[unroll]] for (uint h_ = 1u; h_ < 128u; h_ <<= 1) {           \
+        const float o_ = sh[i ^ h_];                                \
+        barrier();                                                  \
+        v = (i & h_) == 0u ? v + o_ : o_ - v;                       \
+        sh[i] = v;                                                  \
+        barrier();                                                  \
+    }
+
+void main() {
+    const uint i = gl_LocalInvocationID.x;
+    if (pc.op == 0u) {
+        const uint b = gl_WorkGroupID.x, m = gl_WorkGroupID.y, q = gl_WorkGroupID.z;
+        Pair pr = Pair(pc.pairs + uint64_t(q) * 16ul);
+        const uint64_t sa = pr.slot;
+        if (sa == 0ul) return;   // 2026-11-18: MTP verify runs fixed grids over 16 pairs, unused ones zero (uniform per workgroup)
+        const uint n = b * 128u + i;
+        float v = F32(pc.a + uint64_t(pr.token) * GLM_HID * 4ul).v[n] * float(H16(sa + (m == 0u ? GLM_G_SUH : GLM_U_SUH)).v[n]);
+        HAD128(v, sg, i)
+        F32(pc.b).v[(q * 2u + m) * GLM_HID + n] = v * RSQRT128;
+    } else if (pc.op == 1u) {
+        const uint b = gl_WorkGroupID.x, q = gl_WorkGroupID.y;
+        Pair pr = Pair(pc.pairs + uint64_t(q) * 16ul);
+        const uint64_t sa = pr.slot;
+        if (sa == 0ul) return;
+        const uint n = b * 128u + i;
+        float g = F32(pc.a).v[q * 2u * GLM_FFN + n], u = F32(pc.a).v[q * 2u * GLM_FFN + GLM_FFN + n];
+        sg[i] = g; su[i] = u;
+        barrier();
+        [[unroll]] for (uint h = 1u; h < 128u; h <<= 1) {
+            const float og = sg[i ^ h], ou = su[i ^ h];
+            barrier();
+            g = (i & h) == 0u ? g + og : og - g;
+            u = (i & h) == 0u ? u + ou : ou - u;
+            sg[i] = g; su[i] = u;
+            barrier();
+        }
+        g = min(bf16r(g * RSQRT128 * float(H16(sa + GLM_G_SVH).v[n])), GLM_SWIGLU_LIMIT);
+        u = clamp(bf16r(u * RSQRT128 * float(H16(sa + GLM_U_SVH).v[n])), -GLM_SWIGLU_LIMIT, GLM_SWIGLU_LIMIT);
+        float v = bf16r(g / (1.0 + exp(-g)) * u) * float(H16(sa + GLM_D_SUH).v[n]);
+        HAD128(v, sg, i)
+        F32(pc.b).v[q * GLM_FFN + n] = v * RSQRT128;
+    } else {
+        const uint n = gl_WorkGroupID.x * 128u + i, en = gl_WorkGroupID.y;
+        const uint t = U32(pc.toks + uint64_t(en) * 48ul).v[0], nq = U32(pc.toks + uint64_t(en) * 48ul).v[1];
+        // accumulate onto the token's running sum (not a per-batch partial + one add): the f32 add sequence is then the
+        // expert order alone, independent of where the batch / wave boundaries fall (chunk 1,024 vs 4,096 bit-identical)
+        float acc = F32(pc.b).v[t * GLM_HID + n];
+        for (uint k = 0u; k < nq; ++k) {
+            const uint q = U32(pc.toks + uint64_t(en) * 48ul).v[2u + k];
+            Pair pr = Pair(pc.pairs + uint64_t(q) * 16ul);
+            float v = F32(pc.a).v[q * GLM_HID + n];
+            HAD128(v, sg, i)
+            acc += bf16r(pr.wt * bf16r(v * RSQRT128 * float(H16(pr.slot + GLM_D_SVH).v[n])));
+            barrier();
+        }
+        F32(pc.b).v[t * GLM_HID + n] = acc;
+    }
+}

@@ -1,0 +1,83 @@
+#version 460
+// GLM latent cache write: rows of `cols` (= 512) bf16-valued floats (src, contiguous) -> cache rows at base + (pos + r) *
+// row bytes, pos read from a host-written word (decode: the command buffer is recorded once; prefill: the chunk's first
+// position). One row per workgroup of 256 threads (two values each). Grid (rows).
+//   default: bf16 rows (1,024 B: exact, the reference latent is the bf16 kv_a_layernorm output)
+//   KVQ 8:   int8 rows, symmetric per-row step = absmax / 127 (codes 512 B | f32 step | pad) = 528 B (S32 rung B analog)
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(local_size_x = 256) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer W32 { float v[]; };
+// C5: with a quantized cache the newest 128 positions are also kept exact: flags bit 1 writes the bf16 row into the
+// window ring (ring + (pos & 127) * 1 KB); bit 0 writes the cache row (0 = ring only: the prefill writes the ring after
+// its attention so a 1,024-token chunk cannot overwrite rows its own queries still read)
+layout(push_constant) uniform PC { uint64_t src; uint64_t base; uint64_t pos; uint n; uint cols; uint64_t ring; uint flags; uint pad; } pc;
+//   KVQ 4:   512-point orthonormal Walsh-Hadamard rotated row (NoPE latent: the whole row rotates; the query is rotated
+//            alike in glm_attn), 16-level midrise codes, step 0.3352 x the row RMS (MSE-optimal uniform step for Gaussian
+//            data, S32 k4v4): value = (code - 7.5) * step. Codes 256 B (element 8w + j in nibble j of word w) | f32 step | pad
+//            = 272 B
+#if KVQ == 4
+const uint ROWB = 272u;
+shared float red[8];
+shared float hv[512];
+shared uint qb[512];
+#elif defined(KVQ)
+const uint ROWB = 528u;
+shared float red[8];
+#else
+const uint ROWB = 1024u;
+#endif
+void main() {
+    const uint t = gl_LocalInvocationID.x, r = gl_WorkGroupID.x, c = 2u * t;
+    if (r * pc.cols >= pc.n) return;
+    const uint64_t s = pc.src + uint64_t(r * pc.cols) * 4ul;
+    const float x0 = F32(s).v[c], x1 = F32(s).v[c + 1u];
+    const uint rp = U32(pc.pos).v[0] + r;
+    const uint64_t dst = pc.base + uint64_t(rp) * uint64_t(ROWB);
+#ifdef KVQ
+    if ((pc.flags & 2u) != 0u) U32(pc.ring + uint64_t(rp & 127u) * 1024ul).v[t] = (floatBitsToUint(x0) >> 16) | ((floatBitsToUint(x1) >> 16) << 16);
+    if ((pc.flags & 1u) == 0u) return;
+#endif
+#if KVQ == 4
+    hv[c] = x0; hv[c + 1u] = x1;
+    for (uint h = 1u; h < 512u; h <<= 1u) {
+        barrier();
+        for (uint e = t; e < 512u; e += 256u) if ((e & h) == 0u) { const float a = hv[e], b = hv[e + h]; hv[e] = a + b; hv[e + h] = a - b; }
+    }
+    barrier();
+    const float r0 = hv[c] * 0.04419417382415922, r1 = hv[c + 1u] * 0.04419417382415922;   // / sqrt(512)
+    float ss = subgroupAdd(r0 * r0 + r1 * r1);
+    if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = ss;
+    barrier();
+    float tot = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) tot += red[i];
+    const float rms = sqrt(tot / 512.0), st = rms > 0.0 ? 0.3352 * rms : 1.0;
+    qb[c] = uint(clamp(int(floor(r0 / st + 8.0)), 0, 15));
+    qb[c + 1u] = uint(clamp(int(floor(r1 / st + 8.0)), 0, 15));
+    barrier();
+    if (t < 64u) {
+        uint w = 0u;
+        for (uint j = 0u; j < 8u; ++j) w |= qb[8u * t + j] << (4u * j);
+        U32(dst).v[t] = w;
+    }
+    if (t == 64u) W32(dst + 256ul).v[0] = st;
+#elif defined(KVQ)
+    float m = subgroupMax(max(abs(x0), abs(x1)));
+    if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = m;
+    barrier();
+    float amax = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) amax = max(amax, red[i]);
+    const float step = amax > 0.0 ? amax / 127.0 : 1.0;
+    const uint q0 = uint(int(clamp(round(x0 / step), -127.0, 127.0))) & 255u, q1 = uint(int(clamp(round(x1 / step), -127.0, 127.0))) & 255u;
+    const uint mine = q0 | (q1 << 8), other = subgroupShuffleXor(mine, 1u);
+    if ((t & 1u) == 0u) U32(dst).v[t >> 1] = mine | (other << 16);
+    if (t == 0u) W32(dst + 512ul).v[0] = step;
+#else
+    // the values are bf16 already (rms op 1 rounds): take the top halves
+    U32(dst).v[t] = (floatBitsToUint(x0) >> 16) | ((floatBitsToUint(x1) >> 16) << 16);
+#endif
+}

@@ -1,0 +1,140 @@
+#version 460
+// glm_attn_mq4.comp (2026-11-18) -- glm_attn_mq with 4 heads per lane: the DSA prefill attention as MQA over the shared
+// absorbed latent row (512, K = V). glm_attn_mq (lane = 1 head x 64 dims) is LDS bound: per row and wave 64 ds_read_b64
+// for 128 FMAs (two SIMDs share the CU's LDS = 2x the VALU time), 1046 s_waitcnt per block, 255 VGPRs.
+// Here wave w of the 256 threads owns heads 4w .. 4w + 3 (of the workgroup's 32) and lane L owns the 16 dims
+// {4 (L + 32 i) .. + 3 : i < 4} of all 4 heads: one row read (4 vec4, consecutive across lanes = no bank conflicts) feeds
+// 64 FMAs, 4x fewer LDS bytes per FMA. Scores = 4 per-lane partial dots, butterfly-summed over the 32 lanes.
+// Rows of the next block are loaded into registers while the current block computes (one workgroup per CU fits).
+// Numerics as glm_attn_mq (fp32 rows = bf16 exact, bf16r(p) for P.V, unrounded p into l, bf16r(o / l)) except: scores
+// in log2 units (q pre-scaled by scale * log2 e) and a lazy online max (rescale only past m + 8), so p carries a
+// per-head constant factor <= 256 that cancels in o / l; masking = an additive -inf per row (straight-line blocks).
+// Not bit-identical to glm_attn_mq (score sum order). Grid (2, tokens). Push constants = glm_attn's.
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+#include "ds_exl3.glsl"   // F32 / U32 / bf16r
+#ifndef MQ_NT
+#define MQ_NT 256                   // threads (2026-11-18 decode: 128 = 4 waves, with HPL 2 three workgroups per CU)
+#endif
+layout(local_size_x = MQ_NT) in;
+layout(push_constant) uniform PC { uint64_t q; uint64_t ring; uint64_t ckv; uint64_t idx; uint64_t sink; uint64_t outp;
+                                   uint nidx; float scale; uint64_t chunk; uint64_t ntab; uint istride; uint pad; } pc;
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer F4 { vec4 v[]; };
+#ifndef MQ_RB
+#define MQ_RB 4
+#endif
+#ifndef HPL
+#define HPL 4u                      // heads per lane (2026-11-18 decode -DHPL=2u: ~half the VGPRs, 2 workgroups per CU)
+#endif
+const uint RB = MQ_RB;              // rows per block (8: 255 VGPRs + scratch spills)
+const uint NT = MQ_NT, SRS = NT / 64u;   // staging rows per pass
+const uint NU = RB / SRS;           // staging loads per thread
+shared vec4 ks[RB * 128u];          // [row][quad]
+shared float rbias[RB];         // 0 = valid row, -inf = masked / past nidx
+const float LAZY = 8.0;             // log2 units: rescale o only when the max grows past m + 8 (p <= 256; FA4-style)
+
+void main() {
+#ifdef DQ
+    const uint t = gl_LocalInvocationID.x, ty = 0u, L = t & 31u;   // decode: one query, workgroup row y = row split
+#else
+    const uint t = gl_LocalInvocationID.x, ty = gl_WorkGroupID.y, L = t & 31u;
+#endif
+    const uint h0 = gl_WorkGroupID.x * ((NT / 32u) * HPL) + (t >> 5u) * HPL;
+    const uint64_t Q = pc.q + uint64_t(ty) * 32768ul * 4ul, O = pc.outp + uint64_t(ty) * 32768ul * 4ul;
+    const uint64_t IX = pc.idx + uint64_t(ty) * pc.istride * 4ul;
+    const uint nidx = pc.ntab != 0ul ? U32(pc.ntab).v[ty] : pc.nidx;
+#ifdef DQ
+    // 2026-11-18 glm_attn_dq: split S = pc.pad of the selected rows (flash-decoding); partial (o, m, l) per split and head
+    const uint S = pc.pad, chunk = ((nidx + S - 1u) / S + RB - 1u) / RB * RB;
+    const uint rb0 = min(nidx, gl_WorkGroupID.y * chunk), re = min(nidx, rb0 + chunk);
+#else
+    const uint rb0 = 0u, re = nidx;
+#endif
+    vec4 qv[HPL][4], o[HPL][4];   // [head][i]: dims 4 (L + 32 i) .. + 3
+    [[unroll]] for (uint hh = 0u; hh < HPL; ++hh) [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        qv[hh][i] = F4(Q + uint64_t(((h0 + hh) * 128u + L) * 16u)).v[32u * i] * (pc.scale * 1.4426950408889634);   // scores in log2 units
+        o[hh][i] = vec4(0.0);
+    }
+    float m[HPL], l[HPL];
+    [[unroll]] for (uint hh = 0u; hh < HPL; ++hh) { m[hh] = -1e30; l[hh] = 0.0; }
+    // staging: thread t loads 16 B (8 bf16) x NU per block: row r = t >> 6 (+ 4 u), oct c = t & 63
+    const uint sr = t >> 6u, sc = t & 63u;
+    uvec4 pre[NU];
+    uint pid[NU];
+    [[unroll]] for (uint u = 0u; u < NU; ++u) {
+        const uint r = rb0 + sr + SRS * u;
+        pid[u] = r < re ? U32(IX).v[r] : 0x80000000u;
+        pre[u] = (pid[u] & 0x80000000u) == 0u ? U4(pc.ckv + uint64_t(pid[u] & 0x1FFFFFFFu) * 1024ul).v[sc] : uvec4(0u);
+    }
+    for (uint b0 = rb0; b0 < re; b0 += RB) {
+        barrier();   // the previous block is consumed
+        [[unroll]] for (uint u = 0u; u < NU; ++u) {
+            const uint r = sr + SRS * u;
+            const uvec4 v = pre[u];
+            ks[r * 128u + 2u * sc] = vec4(uintBitsToFloat(v.x << 16), uintBitsToFloat(v.x & 0xFFFF0000u), uintBitsToFloat(v.y << 16), uintBitsToFloat(v.y & 0xFFFF0000u));
+            ks[r * 128u + 2u * sc + 1u] = vec4(uintBitsToFloat(v.z << 16), uintBitsToFloat(v.z & 0xFFFF0000u), uintBitsToFloat(v.w << 16), uintBitsToFloat(v.w & 0xFFFF0000u));
+            if (sc == 0u) rbias[r] = (pid[u] & 0x80000000u) == 0u ? 0.0 : -1.0 / 0.0;
+        }
+        barrier();
+        if (b0 + RB < re) {   // next block's rows -> registers while this block computes
+            [[unroll]] for (uint u = 0u; u < NU; ++u) {
+                const uint r = b0 + RB + sr + SRS * u;
+                pid[u] = r < re ? U32(IX).v[r] : 0x80000000u;
+                pre[u] = (pid[u] & 0x80000000u) == 0u ? U4(pc.ckv + uint64_t(pid[u] & 0x1FFFFFFFu) * 1024ul).v[sc] : uvec4(0u);
+            }
+        }
+        float s[HPL][RB];
+        float bm[HPL];
+        [[unroll]] for (uint hh = 0u; hh < HPL; ++hh) bm[hh] = -1e30;
+        [[unroll]] for (uint r = 0u; r < RB; ++r) {
+            vec4 kv[4];
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) kv[i] = ks[r * 128u + L + 32u * i];
+            float d[HPL];
+            [[unroll]] for (uint hh = 0u; hh < HPL; ++hh) {
+                float a = 0.0;
+                [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                    a = fma(qv[hh][i].x, kv[i].x, a); a = fma(qv[hh][i].y, kv[i].y, a);
+                    a = fma(qv[hh][i].z, kv[i].z, a); a = fma(qv[hh][i].w, kv[i].w, a);
+                }
+                d[hh] = a;
+            }
+            [[unroll]] for (uint hh = 0u; hh < HPL; ++hh) {
+                float a = d[hh];
+                a += subgroupShuffleXor(a, 1u); a += subgroupShuffleXor(a, 2u); a += subgroupShuffleXor(a, 4u);
+                a += subgroupShuffleXor(a, 8u); a += subgroupShuffleXor(a, 16u);
+                s[hh][r] = a + rbias[r];
+                bm[hh] = max(bm[hh], s[hh][r]);
+            }
+        }
+        [[unroll]] for (uint hh = 0u; hh < HPL; ++hh) if (bm[hh] > m[hh] + LAZY) {   // rare after the first blocks
+            const float c = exp2(m[hh] - bm[hh]);
+            m[hh] = bm[hh];
+            l[hh] *= c;
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) o[hh][i] *= c;
+        }
+        [[unroll]] for (uint r = 0u; r < RB; ++r) {
+            vec4 kv[4];
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) kv[i] = ks[r * 128u + L + 32u * i];
+            [[unroll]] for (uint hh = 0u; hh < HPL; ++hh) {
+                const float p = exp2(s[hh][r] - m[hh]);   // masked rows: 0 (their kv rows are zeros)
+                l[hh] += p;
+                const float pb = bf16r(p);
+                [[unroll]] for (uint i = 0u; i < 4u; ++i) o[hh][i] = fma(vec4(pb), kv[i], o[hh][i]);
+            }
+        }
+    }
+#ifdef DQ
+    // partial of split y at sink + ((y * 64 + head) * 516) floats: o[512] (unnormalized), m (log2 units), l
+    [[unroll]] for (uint hh = 0u; hh < HPL; ++hh) {
+        const uint64_t P = pc.sink + uint64_t((gl_WorkGroupID.y * 64u + h0 + hh) * 516u) * 4ul;
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) F4(P + uint64_t(L) * 16ul).v[32u * i] = o[hh][i];
+        if (L == 0u) { F32(P).v[512] = rb0 < re ? m[hh] : -1.0 / 0.0; F32(P).v[513] = l[hh]; }
+    }
+#else
+    [[unroll]] for (uint hh = 0u; hh < HPL; ++hh) [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        const vec4 v = o[hh][i] / l[hh];
+        F4(O + uint64_t(((h0 + hh) * 128u + L) * 16u)).v[32u * i] = vec4(bf16r(v.x), bf16r(v.y), bf16r(v.z), bf16r(v.w));
+    }
+#endif
+}

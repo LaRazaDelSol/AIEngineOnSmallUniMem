@@ -1,0 +1,66 @@
+#version 460
+// glm_hgemm.comp (2026-11-18) -- fp16-weight GEMM for the prefill: y[z][b][n] = sum_k W[b * wb + n][k] * x[z][b][k].
+// Replaces ds_mv (mvb16: one matvec per token, the fp16 weights re-read for every token; 0.6 TFLOPS) and ds_mv_z (the
+// absorbed MLA q / v per head and token; 0.3 TFLOPS) in the layer-major prefill: one workgroup per 64 tokens x 64
+// outputs of one batch, K in steps of 32 through LDS (x f32 and W fp16 -> f32, rows padded to 68 floats), each thread a
+// 4 token x 4 output register tile (16 FMAs per two b128 LDS reads). fp32 accumulation in k order per output; not
+// bit-identical to ds_mv (its lane-strided sum + subgroup reduction). outm 1 = bf16-rounded out.
+// Grid (ceil(N / 64), ceil(T / 64), batches). K must be a multiple of 32.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32 { uint v[]; };
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC {
+    uint64_t w; uint64_t x; uint64_t y;
+    uint K, N, T, outm;
+    uint wb;        // weight rows per batch (0: one matrix for every batch)
+    uint xs, ys;    // floats per batch inside a token's x / y row
+    uint zx, zy;    // floats per token
+} pc;
+float bf16r(float v) { uint u = floatBitsToUint(v); u += 0x7FFFu + ((u >> 16) & 1u); return uintBitsToFloat(u & 0xFFFF0000u); }
+const uint TS = 68u;   // padded row (floats): 16 B aligned, rows 4 banks apart
+shared float xt[32 * TS];   // [k][token]
+shared float wt[32 * TS];   // [k][output]
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint n0 = gl_WorkGroupID.x * 64u, z0 = gl_WorkGroupID.y * 64u, b = gl_WorkGroupID.z;
+    const uint tr = tid >> 4, tc = tid & 15u;   // tokens tr*4 .. +3, outputs tc*4 .. +3
+    const uint64_t X = pc.x + uint64_t(b) * pc.xs * 4ul, Y = pc.y + uint64_t(b) * pc.ys * 4ul;
+    const uint64_t W = pc.w + uint64_t(b) * pc.wb * pc.K * 2ul;
+    float acc[4][4];
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) [[unroll]] for (uint j = 0u; j < 4u; ++j) acc[i][j] = 0.0;
+    for (uint k0 = 0u; k0 < pc.K; k0 += 32u) {
+        barrier();
+        [[unroll]] for (uint u = 0u; u < 8u; ++u) {   // x: 64 tokens x 32 k (a wave reads one token's 128 B run)
+            const uint idx = tid + u * 256u, zz = idx >> 5, kk = idx & 31u, z = z0 + zz;
+            xt[kk * TS + zz] = z < pc.T ? F32(X + uint64_t(z) * pc.zx * 4ul).v[k0 + kk] : 0.0;
+        }
+        [[unroll]] for (uint u = 0u; u < 4u; ++u) {   // W: 64 outputs x 32 k fp16 = 16 words per output row
+            const uint idx = tid + u * 256u, nn = idx >> 4, kw = idx & 15u, n = n0 + nn;
+            vec2 f = vec2(0.0);
+            if (n < pc.N) f = vec2(unpackFloat2x16(U32(W + (uint64_t(n) * pc.K + k0) * 2ul).v[kw]));
+            wt[(2u * kw) * TS + nn] = f.x;
+            wt[(2u * kw + 1u) * TS + nn] = f.y;
+        }
+        barrier();
+        [[unroll]] for (uint kk = 0u; kk < 32u; ++kk) {
+            const vec4 xv = vec4(xt[kk * TS + tr * 4u], xt[kk * TS + tr * 4u + 1u], xt[kk * TS + tr * 4u + 2u], xt[kk * TS + tr * 4u + 3u]);
+            const vec4 wv = vec4(wt[kk * TS + tc * 4u], wt[kk * TS + tc * 4u + 1u], wt[kk * TS + tc * 4u + 2u], wt[kk * TS + tc * 4u + 3u]);
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                acc[i][0] = fma(xv[i], wv.x, acc[i][0]); acc[i][1] = fma(xv[i], wv.y, acc[i][1]);
+                acc[i][2] = fma(xv[i], wv.z, acc[i][2]); acc[i][3] = fma(xv[i], wv.w, acc[i][3]);
+            }
+        }
+    }
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        const uint z = z0 + tr * 4u + i;
+        if (z >= pc.T) continue;
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            const uint n = n0 + tc * 4u + j;
+            if (n < pc.N) F32(Y + uint64_t(z) * pc.zy * 4ul).v[n] = pc.outm == 1u ? bf16r(acc[i][j]) : acc[i][j];
+        }
+    }
+}

@@ -1,0 +1,73 @@
+#version 460
+// kda_step.comp -- one decode step of GLM-5.3-Flash KDA (Kimi Delta Attention), fork of gdn_step.comp (S13/S17 layout:
+// one head per workgroup, 512 threads = 128 value dims j x 4 k-quarters, state read once into registers).
+// Source of truth: transformers modeling_glm5_next.py recurrent_kimi_delta_attention (L464-514), ForgetGate (L340-370),
+// RMSNormGated (L375-394). The only change vs GDN: the decay is per head AND per key channel,
+//   S[k][j] *= exp(g[h][k]),  g = -5 * sigmoid(exp(A_log[h]) * (f_b(f_a(x))[h,k] + dt_bias[h,k]))  in (-5, 0)
+// and q/k have 64 heads of their own (no GQA). Order of ops = the reference: decay, kv_mem = S^T k, delta = (v-kv)*beta,
+// S += k (x) delta, o = S^T q.
+//   conv (24576): q [64 x 128] | k [64 x 128] | v [64 x 128]   (after the depthwise conv4 + SiLU)
+//   proj (16448): fb [64 x 128] (f_b_proj output, before dt_bias) | gb [64 x 128] (g_b_proj output) | b [64] (b_proj)
+//   S[h][k][j] fp32 state (64 x 128 x 128 = 4 MiB per layer)
+#include "common.glsl"
+layout(local_size_x = 512) in;
+layout(push_constant) uniform PC {
+    uint64_t conv; uint64_t proj; uint64_t state; uint64_t alog; uint64_t dtb; uint64_t normw; uint64_t outp; uint64_t state_out; float eps;
+} pc;
+shared float qs[128];
+shared float ks[128];
+shared float eg[128];      // exp(g[h][k])
+shared float part[4][128];
+shared float red[8];
+void main() {
+    const uint h = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x, j = tid & 127u, kq = tid >> 7;
+    F32 C = F32(pc.conv), P = F32(pc.proj), S = F32(pc.state), O = F32(pc.outp), SO = F32(pc.state_out);
+    // l2norm of q and k: x / sqrt(sum x^2 + 1e-6) (FLA form, L452-460); q also scaled by 1/sqrt(128)
+    float q = 0.0, k = 0.0;
+    if (kq == 0u) { q = C.v[h * 128u + j]; k = C.v[8192u + h * 128u + j]; }
+    float sq = subgroupAdd(q * q), sk = subgroupAdd(k * k);
+    if (gl_SubgroupInvocationID == 0u && gl_SubgroupID < 2u) { red[gl_SubgroupID] = sq; red[4u + gl_SubgroupID] = sk; }
+    if (kq == 1u) {   // threads 128..255 compute the per-channel decay of row k = j
+        const float x = P.v[h * 128u + j] + F32(pc.dtb).v[h * 128u + j];
+        const float sg = 1.0 / (1.0 + exp(-exp(F32(pc.alog).v[h]) * x));
+        eg[j] = exp(-5.0 * sg);
+    }
+    barrier();
+    if (kq == 0u) {
+        qs[j] = q * inversesqrt(red[0] + red[1] + 1e-6) * inversesqrt(128.0);
+        ks[j] = k * inversesqrt(red[4] + red[5] + 1e-6);
+    }
+    barrier();
+    const float beta = 1.0 / (1.0 + exp(-P.v[16384u + h]));
+    const uint sb = h * 128u * 128u, k0 = kq * 32u;
+    // the thread's 32 state values, decayed once (S * exp(g)), kept in registers for both passes
+    float sr[32];
+    [[unroll]] for (uint i = 0u; i < 32u; ++i) sr[i] = S.v[sb + (k0 + i) * 128u + j] * eg[k0 + i];
+    float kv = 0.0;
+    [[unroll]] for (uint i = 0u; i < 32u; ++i) kv += sr[i] * ks[k0 + i];
+    part[kq][j] = kv;
+    barrier();
+    const float v = C.v[16384u + h * 128u + j];
+    const float delta = (v - (part[0][j] + part[1][j] + part[2][j] + part[3][j])) * beta;
+    barrier();
+    float o = 0.0;
+    [[unroll]] for (uint i = 0u; i < 32u; ++i) {
+        const uint kk = k0 + i;
+        const float s = sr[i] + ks[kk] * delta;
+        SO.v[sb + kk * 128u + j] = s;
+        o += s * qs[kk];
+    }
+    part[kq][j] = o;
+    barrier();
+    o = part[0][j] + part[1][j] + part[2][j] + part[3][j];
+    // RMSNormGated over the 128 value dims, fp32: o * rsqrt(mean(o^2) + eps) * w[j] * sigmoid(gate[h][j])
+    float so = kq == 0u ? o * o : 0.0;
+    so = subgroupAdd(so);
+    if (gl_SubgroupInvocationID == 0u && gl_SubgroupID < 2u) red[gl_SubgroupID] = so;
+    barrier();
+    if (kq == 0u) {
+        const float r = inversesqrt((red[0] + red[1]) / 128.0 + pc.eps);
+        const float z = P.v[8192u + h * 128u + j];
+        O.v[h * 128u + j] = o * r * F32(pc.normw).v[j] / (1.0 + exp(-z));
+    }
+}

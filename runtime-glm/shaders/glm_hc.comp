@@ -1,0 +1,67 @@
+#version 460
+// GLM mHC coefficients: ds_hc.comp with the GLM stream width 4 x 4096 = 16384 (math identical: modeling_glm5_next L286-330,
+// unweighted rmsnorm eps = rms_norm_eps, pre/post/comb, softmax rows, column norm once, then iters-1 row/col rounds).
+//  pass 0 (grid 24): mixes[j] = dot(h[0..16384), fn[j]) * rsqrt(mean(h^2) + eps)            f32 like F.linear(x, hc_fn)
+//  pass 1 (grid 1):  pre = sigmoid(m*s0 + b) + hc_eps, post = 2 sigmoid(m*s1 + b), comb = sinkhorn(softmax(m*s2 + b))
+//  out layout: [0..3] pre, [4..7] post, [8..23] comb[i][j]
+#include "glm_exl3.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint64_t h; uint64_t fn; uint64_t mixes; uint64_t base; uint64_t scale; uint64_t outp;
+                                   uint pass; float eps; float hc_eps; uint iters; } pc;
+// S36 batch: token = gl_WorkGroupID.y (h + y*16384, mixes/out + y*32 floats)
+shared float red[16], red2[16];
+
+void main() {
+    const uint i = gl_LocalInvocationID.x, ty = gl_WorkGroupID.y;
+    const uint64_t H = pc.h + uint64_t(ty) * 16384ul * 4ul, MX = pc.mixes + uint64_t(ty) * 128ul, OU = pc.outp + uint64_t(ty) * 128ul;
+    if (pc.pass == 0u) {
+        const uint j = gl_WorkGroupID.x;
+        float ss = 0.0, dt = 0.0;
+        for (uint k0 = i; k0 < 16384u; k0 += 8u * 256u) {   // 2026-11-17: 8 x 2 loads in flight, same accumulation order
+            float xq[8], fq[8];
+            [[unroll]] for (uint u = 0u; u < 8u; ++u) { xq[u] = F32(H).v[k0 + u * 256u]; fq[u] = F32(pc.fn).v[j * 16384u + k0 + u * 256u]; }
+            [[unroll]] for (uint u = 0u; u < 8u; ++u) { ss += xq[u] * xq[u]; dt += xq[u] * fq[u]; }
+        }
+        ss = subgroupAdd(ss); dt = subgroupAdd(dt);
+        if (gl_SubgroupInvocationID == 0u) { red[gl_SubgroupID] = ss; red2[gl_SubgroupID] = dt; }
+        barrier();
+        if (i == 0u) {
+            float s = 0.0, d = 0.0;
+            for (uint k = 0u; k < gl_NumSubgroups; ++k) { s += red[k]; d += red2[k]; }
+            F32(MX).v[j] = d * inversesqrt(s / 16384.0 + pc.eps);
+        }
+        return;
+    }
+    if (i != 0u) return;
+    F32 m = F32(MX), b = F32(pc.base), sc = F32(pc.scale), o = F32(OU);
+    for (uint j = 0u; j < 4u; ++j) {
+        o.v[j] = 1.0 / (1.0 + exp(-(m.v[j] * sc.v[0] + b.v[j]))) + pc.hc_eps;
+        o.v[4u + j] = 2.0 / (1.0 + exp(-(m.v[4u + j] * sc.v[1] + b.v[4u + j])));
+    }
+    float c[16];
+    for (uint r = 0u; r < 4u; ++r) {
+        float mx = -1e30;
+        for (uint k = 0u; k < 4u; ++k) { c[r * 4u + k] = m.v[8u + r * 4u + k] * sc.v[2] + b.v[8u + r * 4u + k]; mx = max(mx, c[r * 4u + k]); }
+        float s = 0.0;
+        for (uint k = 0u; k < 4u; ++k) { c[r * 4u + k] = exp(c[r * 4u + k] - mx); s += c[r * 4u + k]; }
+        for (uint k = 0u; k < 4u; ++k) c[r * 4u + k] = c[r * 4u + k] / s + pc.hc_eps;
+    }
+    for (uint k = 0u; k < 4u; ++k) {
+        float s = 0.0;
+        for (uint r = 0u; r < 4u; ++r) s += c[r * 4u + k];
+        for (uint r = 0u; r < 4u; ++r) c[r * 4u + k] /= s + pc.hc_eps;
+    }
+    for (uint it = 1u; it < pc.iters; ++it) {
+        for (uint r = 0u; r < 4u; ++r) {
+            float s = 0.0;
+            for (uint k = 0u; k < 4u; ++k) s += c[r * 4u + k];
+            for (uint k = 0u; k < 4u; ++k) c[r * 4u + k] /= s + pc.hc_eps;
+        }
+        for (uint k = 0u; k < 4u; ++k) {
+            float s = 0.0;
+            for (uint r = 0u; r < 4u; ++r) s += c[r * 4u + k];
+            for (uint r = 0u; r < 4u; ++r) c[r * 4u + k] /= s + pc.hc_eps;
+        }
+    }
+    for (uint k = 0u; k < 16u; ++k) o.v[8u + k] = c[k];
+}

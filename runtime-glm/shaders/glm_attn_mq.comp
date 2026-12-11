@@ -1,0 +1,86 @@
+#version 460
+// glm_attn_mq.comp (2026-11-18) -- GLM-5.3-Flash prefill attention as MQA: the absorbed MLA latent row (512, K = V) is
+// shared by all 64 heads, so ONE workgroup per token covers all 64 heads and reads each selected row once (glm_attn_hg:
+// one workgroup per token x 8 heads, the query re-read from LDS for every multiply-add = LDS bound, ~1 TFLOPS).
+// 256 threads = 32 heads x 8 dim-eighths (2 workgroups per token: 512 threads would cap a wave at 128 VGPRs in CU mode and
+// spill): lane (h, e) keeps q[h][64e .. 64e+63] and o[h][same dims] in registers.
+// Per block of RB selected rows: rows -> LDS as fp32 (bf16 exact; window 27: an fp16 copy overflowed = KL 0.27), one
+// 272 B segment per eighth (16 B pad: the 8 eighths' b128 reads hit distinct banks); scores = 64 mixed FMAs + 3 shuffles over the 8 lanes of a
+// head; block max -> rescale o once; p = exp(s - m) (bf16-rounded for P.V, unrounded into the sum, as glm_attn); P.V =
+// 64 mixed FMAs per row from the same LDS row. Not bit-identical to glm_attn_hg (sum order); bf16 rows only (no KVQ).
+// Grid (2, tokens). Push constants = glm_attn's.
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "ds_exl3.glsl"   // F32 / U32 / bf16r
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint64_t q; uint64_t ring; uint64_t ckv; uint64_t idx; uint64_t sink; uint64_t outp;
+                                   uint nidx; float scale; uint64_t chunk; uint64_t ntab; uint istride; uint pad; } pc;
+const uint RB = 16u;                // rows per block (32: score registers spill)
+const uint SEG = 17u;               // vec4 per eighth segment: 16 (64 dims) + 1 pad (16 B)
+const uint RS = 8u * SEG;           // vec4 per row
+shared vec4 ks[RB * RS];
+shared uint rows[RB];
+
+void main() {
+    const uint t = gl_LocalInvocationID.x, ty = gl_WorkGroupID.y;
+    const uint h = gl_WorkGroupID.x * 32u + (t >> 3), e = t & 7u;
+    const uint64_t Q = pc.q + uint64_t(ty) * 32768ul * 4ul, O = pc.outp + uint64_t(ty) * 32768ul * 4ul;
+    const uint64_t IX = pc.idx + uint64_t(ty) * pc.istride * 4ul;
+    const uint nidx = pc.ntab != 0ul ? U32(pc.ntab).v[ty] : pc.nidx;
+    float qv[64], o[64];
+    [[unroll]] for (uint i = 0u; i < 64u; ++i) { qv[i] = F32(Q).v[h * 512u + e * 64u + i]; o[i] = 0.0; }
+    float m = -1e30, l = 0.0;
+    for (uint b0 = 0u; b0 < nidx; b0 += RB) {
+        barrier();   // the previous block's rows are consumed
+        if (t < RB) rows[t] = b0 + t < nidx ? U32(IX).v[b0 + t] : 0x80000000u;
+        barrier();
+        // stage: RB rows x 128 bf16 quads (uvec2 loads), RB / 2 per thread (a wave reads 256 B runs of one row)
+        for (uint i = 0u; i < RB / 2u; ++i) {
+            const uint w = t + i * 256u, r = w >> 7, d4 = w & 127u, rid = rows[r];
+            uvec2 v = uvec2(0u);
+            if ((rid & 0x80000000u) == 0u) {
+                const uint64_t ra = pc.ckv + uint64_t(rid & 0x1FFFFFFFu) * 1024ul + uint64_t(d4) * 8ul;
+                v = uvec2(U32(ra).v[0], U32(ra).v[1]);
+            }
+            ks[r * RS + (d4 >> 4) * SEG + (d4 & 15u)] =
+                vec4(uintBitsToFloat(v.x << 16), uintBitsToFloat(v.x & 0xFFFF0000u), uintBitsToFloat(v.y << 16), uintBitsToFloat(v.y & 0xFFFF0000u));
+        }
+        barrier();
+        const uint nb = min(RB, nidx - b0);
+        float s[RB];
+        float bm = -1e30;
+        [[unroll]] for (uint r = 0u; r < RB; ++r) {
+            float d = 0.0;
+            if (r < nb) {
+                const uint base = r * RS + e * SEG;
+                [[unroll]] for (uint i = 0u; i < 16u; ++i) {
+                    const vec4 kv = ks[base + i];
+                    d = fma(qv[4u * i], kv.x, d); d = fma(qv[4u * i + 1u], kv.y, d);
+                    d = fma(qv[4u * i + 2u], kv.z, d); d = fma(qv[4u * i + 3u], kv.w, d);
+                }
+            }
+            d += subgroupShuffleXor(d, 1u);
+            d += subgroupShuffleXor(d, 2u);
+            d += subgroupShuffleXor(d, 4u);
+            const bool ok = r < nb && (rows[r] & 0x80000000u) == 0u;
+            s[r] = ok ? d * pc.scale : -1.0 / 0.0;
+            bm = max(bm, s[r]);
+        }
+        const float nm = max(m, bm), c = exp(m - nm);
+        m = nm;
+        l *= c;
+        [[unroll]] for (uint i = 0u; i < 64u; ++i) o[i] *= c;
+        [[unroll]] for (uint r = 0u; r < RB; ++r) {
+            if (r >= nb) break;
+            const float p = exp(s[r] - nm);
+            l += p;
+            const float pb = bf16r(p);
+            const uint base = r * RS + e * SEG;
+            [[unroll]] for (uint i = 0u; i < 16u; ++i) {
+                const vec4 kv = ks[base + i];
+                o[4u * i] = fma(pb, kv.x, o[4u * i]); o[4u * i + 1u] = fma(pb, kv.y, o[4u * i + 1u]);
+                o[4u * i + 2u] = fma(pb, kv.z, o[4u * i + 2u]); o[4u * i + 3u] = fma(pb, kv.w, o[4u * i + 3u]);
+            }
+        }
+    }
+    [[unroll]] for (uint i = 0u; i < 64u; ++i) F32(O).v[h * 512u + e * 64u + i] = bf16r(o[i] / l);
+}

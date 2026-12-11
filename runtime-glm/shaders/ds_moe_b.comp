@@ -1,0 +1,62 @@
+#version 460
+// S36 batched (multi-token) DS routed-expert helpers around exl3_xmvl. A pair q = (token, expert) routed together:
+//   Pair (16 B): slot (expert slot address) | token | weight
+//  OP 0 had_in  grid (40, 2, npairs): xt[q][m][n] = H128(xq[token][n] * suh_m)/sqrt(128), m = w1 / w3
+//  OP 1 act     grid (18, npairs):    hd[q][n] = H128(bf16 SwiGLU(...) * suh_w2) (ds_act.comp numerics, per-pair weight)
+//  OP 2 combine grid (40, entries):   out[t][n] += sum over the entry's pairs of bf16(H128(yd[q])[n] * svh_w2)
+//                                      entry (32 B): token | n | q[6]
+#include "ds_exl3.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC { uint64_t a; uint64_t b; uint64_t c; uint64_t pairs; uint64_t toks; uint op; uint pad; } pc;
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Pair { uint64_t slot; uint token; float wt; };
+shared float sg[128], su[128];
+
+void main() {
+    const uint i = gl_LocalInvocationID.x;
+    if (pc.op == 0u) {
+        const uint b = gl_WorkGroupID.x, m = gl_WorkGroupID.y, q = gl_WorkGroupID.z;
+        Pair pr = Pair(pc.pairs + uint64_t(q) * 16ul);
+        const uint64_t sa = pr.slot;
+        const uint n = b * 128u + i;
+        float v = F32(pc.a + uint64_t(pr.token) * DS_HID * 4ul).v[n] * float(H16(sa + (m == 0u ? DS_W1_SUH : DS_W3_SUH)).v[n]);
+        DS_HAD128(v, sg, i)
+        F32(pc.b).v[(q * 2u + m) * DS_HID + n] = v * RSQRT128;
+    } else if (pc.op == 1u) {
+        const uint b = gl_WorkGroupID.x, q = gl_WorkGroupID.y;
+        Pair pr = Pair(pc.pairs + uint64_t(q) * 16ul);
+        const uint64_t sa = pr.slot;
+        const uint n = b * 128u + i;
+        float g = F32(pc.a).v[q * 2u * DS_FFN + n], u = F32(pc.a).v[q * 2u * DS_FFN + DS_FFN + n];
+        sg[i] = g; su[i] = u;
+        barrier();
+        [[unroll]] for (uint h = 1u; h < 128u; h <<= 1) {
+            const float og = sg[i ^ h], ou = su[i ^ h];
+            barrier();
+            g = (i & h) == 0u ? g + og : og - g;
+            u = (i & h) == 0u ? u + ou : ou - u;
+            sg[i] = g; su[i] = u;
+            barrier();
+        }
+        g = min(bf16r(g * RSQRT128 * float(H16(sa + DS_W1_SVH).v[n])), DS_SWIGLU_LIMIT);
+        u = clamp(bf16r(u * RSQRT128 * float(H16(sa + DS_W3_SVH).v[n])), -DS_SWIGLU_LIMIT, DS_SWIGLU_LIMIT);
+        float hv = bf16r(pr.wt * (g / (1.0 + exp(-g)) * u));
+        const float sq = pow2ceil(max(subgroupMax(abs(hv)), 1e-4) * (1.0 / 448.0));
+        hv = fp8r(clamp(hv / sq, -448.0, 448.0)) * sq;
+        float v = hv * float(H16(sa + DS_W2_SUH).v[n]);
+        DS_HAD128(v, sg, i)
+        F32(pc.b).v[q * DS_FFN + n] = v * RSQRT128;
+    } else {
+        const uint n = gl_WorkGroupID.x * 128u + i, en = gl_WorkGroupID.y;
+        const uint t = U32(pc.toks + uint64_t(en) * 32ul).v[0], nq = U32(pc.toks + uint64_t(en) * 32ul).v[1];
+        float acc = 0.0;
+        for (uint k = 0u; k < nq; ++k) {
+            const uint q = U32(pc.toks + uint64_t(en) * 32ul).v[2u + k];
+            Pair pr = Pair(pc.pairs + uint64_t(q) * 16ul);
+            float v = F32(pc.a).v[q * DS_HID + n];
+            DS_HAD128(v, sg, i)
+            acc += bf16r(v * RSQRT128 * float(H16(pr.slot + DS_W2_SVH).v[n]));
+            barrier();
+        }
+        F32(pc.b).v[t * DS_HID + n] += acc;
+    }
+}

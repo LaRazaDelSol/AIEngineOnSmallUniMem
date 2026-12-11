@@ -1,0 +1,68 @@
+#version 460
+// 2026-11-17: glm_hc pass 1 + ds_ops op 2 (collapse the 4 streams with `pre`) + ds_ops op 1 (weighted RMSNorm) in ONE
+// workgroup of 128 threads (was 3 dispatches + 3 barriers per mHC unit, 90 units per token). Bit-identical: thread 0 runs the
+// exact pass-1 code, every element of the collapse is the same expression, and the RMS sum keeps op 1's per-thread order
+// (k = i, i + 128, ...) and its subgroup / shared-memory reduction (wave32, 4 subgroups).
+#include "ds_exl3.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC { uint64_t mixes; uint64_t base; uint64_t scale; uint64_t mix; uint64_t h; uint64_t normw;
+                                   uint64_t xa; uint64_t xn; uint n; float eps; float hc_eps; uint iters; } pc;
+shared float red[128];
+shared float pre[4];
+
+void main() {
+    const uint i = gl_LocalInvocationID.x;
+    if (i == 0u) {   // glm_hc.comp pass 1, verbatim
+        F32 m = F32(pc.mixes), b = F32(pc.base), sc = F32(pc.scale), o = F32(pc.mix);
+        for (uint j = 0u; j < 4u; ++j) {
+            o.v[j] = 1.0 / (1.0 + exp(-(m.v[j] * sc.v[0] + b.v[j]))) + pc.hc_eps;
+            o.v[4u + j] = 2.0 / (1.0 + exp(-(m.v[4u + j] * sc.v[1] + b.v[4u + j])));
+        }
+        float c[16];
+        for (uint r = 0u; r < 4u; ++r) {
+            float mx = -1e30;
+            for (uint k = 0u; k < 4u; ++k) { c[r * 4u + k] = m.v[8u + r * 4u + k] * sc.v[2] + b.v[8u + r * 4u + k]; mx = max(mx, c[r * 4u + k]); }
+            float s = 0.0;
+            for (uint k = 0u; k < 4u; ++k) { c[r * 4u + k] = exp(c[r * 4u + k] - mx); s += c[r * 4u + k]; }
+            for (uint k = 0u; k < 4u; ++k) c[r * 4u + k] = c[r * 4u + k] / s + pc.hc_eps;
+        }
+        for (uint k = 0u; k < 4u; ++k) {
+            float s = 0.0;
+            for (uint r = 0u; r < 4u; ++r) s += c[r * 4u + k];
+            for (uint r = 0u; r < 4u; ++r) c[r * 4u + k] /= s + pc.hc_eps;
+        }
+        for (uint it = 1u; it < pc.iters; ++it) {
+            for (uint r = 0u; r < 4u; ++r) {
+                float s = 0.0;
+                for (uint k = 0u; k < 4u; ++k) s += c[r * 4u + k];
+                for (uint k = 0u; k < 4u; ++k) c[r * 4u + k] /= s + pc.hc_eps;
+            }
+            for (uint k = 0u; k < 4u; ++k) {
+                float s = 0.0;
+                for (uint r = 0u; r < 4u; ++r) s += c[r * 4u + k];
+                for (uint r = 0u; r < 4u; ++r) c[r * 4u + k] /= s + pc.hc_eps;
+            }
+        }
+        for (uint k = 0u; k < 16u; ++k) o.v[8u + k] = c[k];
+        for (uint j = 0u; j < 4u; ++j) pre[j] = o.v[j];   // the stored floats (op 2 reads them back from memory)
+    }
+    barrier();
+    float ss = 0.0;
+    for (uint k = i; k < pc.n; k += 128u) {   // op 2: y = bf16(sum_c pre[c] h[c][k]); op 1's sum of squares of the stored y
+        float y = 0.0;
+        [[unroll]] for (uint c = 0u; c < 4u; ++c) y += pre[c] * F32(pc.h).v[c * pc.n + k];
+        const float x = bf16r(y);
+        F32(pc.xa).v[k] = x;
+        ss += x * x;
+    }
+    ss = subgroupAdd(ss);
+    if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = ss;
+    barrier();
+    float tot = 0.0;
+    for (uint k = 0u; k < gl_NumSubgroups; ++k) tot += red[k];
+    const float r = inversesqrt(tot / float(pc.n) + pc.eps);
+    for (uint k = i; k < pc.n; k += 128u) {
+        const float x = F32(pc.xa).v[k];
+        F32(pc.xn).v[k] = bf16r(F32(pc.normw).v[k] * (x * r));
+    }
+}

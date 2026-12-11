@@ -1,0 +1,88 @@
+#version 460
+// S36 DS decode element-wise / small ops, one shader with an op selector (the decode step dispatches ~40 of these per
+// layer; one pipeline keeps the binding cost flat). Subgroup size 32 (one FP8 scale block = one subgroup).
+//  OP 0 actq    in place: x = bf16(fp8(x / s) * s), s = 2^ceil(log2(max(amax32, 1e-4) / 448))   (act_quant inplace)
+//  OP 1 rmsnorm y = bf16(w * (x * rsqrt(mean(x^2) + eps)))   one workgroup, n <= 32768
+//  OP 2 hc_pre  y[d] = bf16(sum_c pre[c] * h[c][d])            grid n/128
+//  OP 3 hc_post h2[j][d] = bf16(post[j] * x[d] + sum_i comb[i][j] * h[i][d])   grid (n/128, 4)
+//  OP 4 rope    x[h][D-64 + 2i..] *= (cos, sin)[i] (conj if inverse), bf16 out; grid nheads, 32 threads
+//  OP 5 swiglu  y = bf16(silu(min(g, 10)) * clamp(u, -10, 10))  (shared expert; g, u bf16 already)
+//  OP 6 fp4q    in place E2M1 quant-dequant per block B (32: E8M0 scale; 16: E4M3 scale), bf16 out; grid n/128
+//  OP 7 round   y = bf16(x)
+//  OP 8 add     y = bf16(a + b)  (routed f32 sum + shared bf16 -> type_as(x))
+#include "ds_exl3.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC {
+    uint64_t a; uint64_t b; uint64_t c; uint64_t d;
+    uint op; uint n; float eps; uint aux;
+    uint sa; uint sb; uint sc; uint sd;   // S36 batch: per-token float strides, token = gl_WorkGroupID.z
+} pc;
+shared float red[128];
+
+void main() {
+    const uint i = gl_LocalInvocationID.x, tz = gl_WorkGroupID.z;
+    const uint64_t A = pc.a + uint64_t(tz) * pc.sa * 4ul, B = pc.b + uint64_t(tz) * pc.sb * 4ul,
+                   C = pc.c + uint64_t(tz) * pc.sc * 4ul, D = pc.d + uint64_t(tz) * pc.sd * 4ul;
+    if (pc.op == 0u) {
+        const uint n = gl_WorkGroupID.x * 128u + i;
+        const float x = F32(A).v[n];
+        const float amax = max(subgroupMax(abs(x)), 1e-4);
+        const float s = pow2ceil(amax * (1.0 / 448.0));
+        F32(A).v[n] = bf16r(fp8r(clamp(x / s, -448.0, 448.0)) * s);
+    } else if (pc.op == 1u) {
+        float ss = 0.0;
+        for (uint k = i; k < pc.n; k += 128u) { const float x = F32(A).v[k]; ss += x * x; }
+        ss = subgroupAdd(ss);
+        if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = ss;
+        barrier();
+        float tot = 0.0;
+        for (uint k = 0u; k < gl_NumSubgroups; ++k) tot += red[k];
+        const float r = inversesqrt(tot / float(pc.n) + pc.eps);
+        for (uint k = i; k < pc.n; k += 128u) F32(C).v[k] = bf16r(F32(B).v[k] * (F32(A).v[k] * r));
+    } else if (pc.op == 2u) {
+        const uint n = gl_WorkGroupID.x * 128u + i;
+        float y = 0.0;
+        [[unroll]] for (uint c = 0u; c < 4u; ++c) y += F32(B).v[c] * F32(A).v[c * pc.n + n];
+        F32(C).v[n] = bf16r(y);
+    } else if (pc.op == 3u) {
+        const uint n = gl_WorkGroupID.x * 128u + i, j = gl_WorkGroupID.y;
+        F32 mix = F32(C);   // [0..3] pre (unused) [4..7] post [8..23] comb (row i, col j)
+        float y = mix.v[4u + j] * F32(B).v[n];
+        float s = 0.0;
+        [[unroll]] for (uint r = 0u; r < 4u; ++r) s += mix.v[8u + r * 4u + j] * F32(A).v[r * pc.n + n];
+        F32(D).v[j * pc.n + n] = bf16r(y + s);
+    } else if (pc.op == 4u) {
+        if (i >= 32u) return;
+        const uint h = gl_WorkGroupID.x;
+        const uint base = h * pc.n + pc.n - 64u + 2u * i;
+        const float cs = F32(B).v[2u * i], sn = (pc.aux != 0u ? -1.0 : 1.0) * F32(B).v[2u * i + 1u];
+        const float x0 = F32(A).v[base], x1 = F32(A).v[base + 1u];
+        F32(A).v[base] = bf16r(x0 * cs - x1 * sn);
+        F32(A).v[base + 1u] = bf16r(x0 * sn + x1 * cs);
+    } else if (pc.op == 5u) {
+        const uint n = gl_WorkGroupID.x * 128u + i;
+        const float g = min(F32(A).v[n], 10.0), u = clamp(F32(B).v[n], -10.0, 10.0);
+        F32(C).v[n] = bf16r(g / (1.0 + exp(-g)) * u);
+    } else if (pc.op == 6u) {
+        const uint n = gl_WorkGroupID.x * 128u + i;
+        const float x = F32(A).v[n];
+        float amax = abs(x);
+        if (pc.aux == 16u) {
+            amax = max(amax, subgroupShuffleXor(amax, 1u)); amax = max(amax, subgroupShuffleXor(amax, 2u));
+            amax = max(amax, subgroupShuffleXor(amax, 4u)); amax = max(amax, subgroupShuffleXor(amax, 8u));
+        } else amax = subgroupMax(amax);
+        float s;
+        if (pc.aux == 16u) s = fp8r(max(amax, 6.0 * 0.001953125) / 6.0);     // E4M3 scale (compressed KV)
+        else s = pow2ceil(max(amax, 6.0 * 1.1754944e-38) * (1.0 / 6.0));      // E8M0 scale (indexer)
+        F32(A).v[n] = bf16r(fp4r(clamp(x / s, -6.0, 6.0)) * s);
+    } else if (pc.op == 7u) {
+        const uint n = gl_WorkGroupID.x * 128u + i;
+        F32(C).v[n] = bf16r(F32(A).v[n]);
+    } else if (pc.op == 9u) {
+        const uint n = gl_WorkGroupID.x * 128u + i;
+        if (n < pc.n) F32(C).v[n] = bf16r(F32(A).v[n] * pc.eps);
+    } else if (pc.op == 8u) {
+        const uint n = gl_WorkGroupID.x * 128u + i;
+        F32(C).v[n] = bf16r(F32(A).v[n] + F32(B).v[n]);
+    }
+}

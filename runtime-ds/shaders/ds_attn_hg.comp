@@ -1,0 +1,113 @@
+#version 460
+// S37 DS sparse attention, head-grouped (wide prefill). DS attention is MQA (one 512-d KV row, K == V, shared by all 64
+// heads), so ds_attn v2 (one workgroup per head) read every KV row 64 times per token: ~84 MB per token per layer.
+// Here one workgroup = one token x HG heads: each row is read once per HG heads in the score pass and once in the P.V pass.
+// Arithmetic is ds_attn v2's, in the same order (bit-identical): 64-entry blocks in list order; per key 4 lanes x 128
+// dims summed sequentially then shuffle-xor 1, 2; block max/sum over the 64 keys with the same subgroup split (wave32:
+// keys 0-31 + 32-63; wave64: one subgroup); exp cast to bf16 for P.V; running f32 sum; sink in the denominator only.
+// Grid (64 / HG, tokens). Push constants = ds_attn's.
+#include "ds_exl3.glsl"
+#define HG 8u
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint64_t q; uint64_t ring; uint64_t ckv; uint64_t idx; uint64_t sink; uint64_t outp;
+                                   uint nidx; float scale; uint64_t chunk; uint64_t ntab; uint istride; uint pad; } pc;
+shared float qs[HG * 520u];         // [head][part][129]: part stride 129 = distinct banks
+shared float sc[HG * 64u];
+shared float ps[HG * 64u];
+shared uint rows[64];
+shared float kst[64u * 4u * 33u];   // one 32-dim chunk of the block's 64 rows (4 parts each), padded
+shared float red[8];
+shared float smx[HG], ssm[HG], scl[HG], nmx[HG];
+
+uint64_t row_addr(uint id) {
+    const uint64_t b = (id & 0x40000000u) != 0u ? pc.ckv : (id & 0x20000000u) != 0u ? pc.chunk : pc.ring;
+    return b + uint64_t(id & 0x1FFFFFFFu) * 2048ul;
+}
+
+void main() {
+    const uint t = gl_LocalInvocationID.x, h0 = gl_WorkGroupID.x * HG, ty = gl_WorkGroupID.y;
+    const uint64_t Q = pc.q + uint64_t(ty) * 32768ul * 4ul, O = pc.outp + uint64_t(ty) * 32768ul * 4ul;
+    const uint64_t IX = pc.idx + uint64_t(ty) * pc.istride * 4ul;
+    const uint nidx = pc.ntab != 0ul ? U32(pc.ntab).v[ty] : pc.nidx;
+    for (uint i = t; i < HG * 512u; i += 256u) qs[(i >> 9) * 520u + ((i >> 7) & 3u) * 129u + (i & 127u)] = F32(Q).v[h0 * 512u + i];
+    if (t < HG) { smx[t] = -1e30; ssm[t] = 0.0; }
+    float a0[HG], a1[HG];
+    [[unroll]] for (uint hh = 0u; hh < HG; ++hh) { a0[hh] = 0.0; a1[hh] = 0.0; }
+    barrier();
+    const uint j = t >> 2, part = t & 3u;
+    const uint spg = 64u / gl_SubgroupSize;      // subgroups per 64 keys: 2 (wave32) or 1 (wave64)
+    const uint hq = t >> 6, key = t & 63u;       // reductions: 4 heads per pass, 64 threads per head
+    for (uint b0 = 0u; b0 < nidx; b0 += 64u) {
+        // ---- scores of the block's 64 entries, all HG heads from one read of each row
+        if (t < 64u) rows[t] = b0 + t < nidx ? U32(IX).v[b0 + t] : 0x80000000u;
+        barrier();
+        const uint id = rows[j];
+        const bool valid = (id & 0x80000000u) == 0u;
+        float ds[HG];
+        [[unroll]] for (uint hh = 0u; hh < HG; ++hh) ds[hh] = 0.0;
+        // rows staged through LDS in 4 chunks of 32 dims per part: 32 lanes read one 128 B run (coalesced); stride 33
+        // keeps a key's 4 parts and the 8 keys of a wave on distinct banks. Each thread still sums d = 0..127 in order.
+        for (uint c = 0u; c < 4u; ++c) {
+            for (uint i = t; i < 64u * 128u; i += 256u) {
+                const uint r = i >> 7, pp = (i >> 5) & 3u, dd = i & 31u, rid = rows[r];
+                kst[(r * 4u + pp) * 33u + dd] = (rid & 0x80000000u) == 0u ? F32(row_addr(rid)).v[pp * 128u + c * 32u + dd] : 0.0;
+            }
+            barrier();
+            if (valid) {
+                for (uint d = 0u; d < 32u; ++d) {
+                    const float rv = kst[(j * 4u + part) * 33u + d];
+                    [[unroll]] for (uint hh = 0u; hh < HG; ++hh) ds[hh] += qs[hh * 520u + part * 129u + c * 32u + d] * rv;
+                }
+            }
+            barrier();
+        }
+        [[unroll]] for (uint hh = 0u; hh < HG; ++hh) {
+            ds[hh] += subgroupShuffleXor(ds[hh], 1u);
+            ds[hh] += subgroupShuffleXor(ds[hh], 2u);
+        }
+        if (part == 0u) {
+            [[unroll]] for (uint hh = 0u; hh < HG; ++hh) sc[hh * 64u + j] = valid ? ds[hh] * pc.scale : -1.0 / 0.0;
+        }
+        barrier();
+        // ---- per head: block max, rescale, bf16 probabilities, block sum (4 heads per pass)
+        for (uint p0 = 0u; p0 < HG; p0 += 4u) {
+            const uint hh = p0 + hq, rb = hq * spg;
+            float m = subgroupMax(sc[hh * 64u + key]);
+            if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = m;
+            barrier();
+            if (key == 0u) {
+                const float bm = spg == 2u ? max(red[rb], red[rb + 1u]) : red[rb];
+                const float nm = max(smx[hh], bm);
+                scl[hh] = exp(smx[hh] - nm);
+                nmx[hh] = nm;
+            }
+            barrier();
+            const float p = exp(sc[hh * 64u + key] - nmx[hh]);
+            ps[hh * 64u + key] = bf16r(p);
+            const float bs = subgroupAdd(p);
+            barrier();
+            if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = bs;
+            barrier();
+            if (key == 0u) {
+                ssm[hh] = ssm[hh] * scl[hh] + (spg == 2u ? red[rb] + red[rb + 1u] : red[rb]);
+                smx[hh] = nmx[hh];
+            }
+            barrier();
+        }
+        // ---- P.V: dims 2t, 2t+1 for all HG heads from one read of each row
+        [[unroll]] for (uint hh = 0u; hh < HG; ++hh) { a0[hh] *= scl[hh]; a1[hh] *= scl[hh]; }
+        const uint nb = min(64u, nidx - b0);
+        for (uint k = 0u; k < nb; ++k) {
+            const uint rid = rows[k];
+            if ((rid & 0x80000000u) != 0u) continue;
+            const vec2 v = V2(row_addr(rid)).v[t];
+            [[unroll]] for (uint hh = 0u; hh < HG; ++hh) { a0[hh] += ps[hh * 64u + k] * v.x; a1[hh] += ps[hh * 64u + k] * v.y; }
+        }
+        barrier();
+    }
+    [[unroll]] for (uint hh = 0u; hh < HG; ++hh) {
+        const float s = ssm[hh] + exp(F32(pc.sink).v[h0 + hh] - smx[hh]);
+        F32(O).v[(h0 + hh) * 512u + 2u * t] = bf16r(a0[hh] / s);
+        F32(O).v[(h0 + hh) * 512u + 2u * t + 1u] = bf16r(a1[hh] / s);
+    }
+}

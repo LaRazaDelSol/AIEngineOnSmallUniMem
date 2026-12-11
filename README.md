@@ -41,6 +41,19 @@ How it gets there, in short (details in [`docs/ARCHITECTURE.md`](docs/ARCHITECTU
 a 1,048,576-token logical context paged to the SSD (4 agents x 262,144 tokens). Details and measurements:
 [`docs/QWEN4-35B-PS5.md`](docs/QWEN4-35B-PS5.md).
 
+## GLM-5.3-Flash and DeepSeek-V4.1-Flash (further engines)
+
+Two more forks of the same engine core, built after the Qwen work:
+
+- `runtime-glm/` serves **GLM-5.3-Flash** (321B, 18B active, 3:1 KDA + DSA hybrid) with the experts streamed from the
+  SSD: about 18-20 tok/s decode (SSD-wait bound), 169 tok/s prefill. Start with [`docs/GLM53-PIVOT.md`](docs/GLM53-PIVOT.md),
+  [`docs/GLM53-AUDIT-AND-PLAN-2026-12-07.md`](docs/GLM53-AUDIT-AND-PLAN-2026-12-07.md) and [`runtime-glm/README.md`](runtime-glm/README.md).
+- `runtime-ds/` is the **DeepSeek-V4.1-Flash** port (about 3 tok/s on the console, 56% expert miss rate; the track was
+  closed). Records: [`docs/S36-DSV41-PORT.md`](docs/S36-DSV41-PORT.md), [`docs/S37-DSV41-SPEED-PASS.md`](docs/S37-DSV41-SPEED-PASS.md),
+  [`docs/S38-DSV41-FOUR-AXES.md`](docs/S38-DSV41-FOUR-AXES.md).
+
+Some design documents cite internal hand-off notes that are not part of this repository.
+
 ## Requirements
 
 This project does not include or explain a PS5 jailbreak. You need a console that already boots Linux.
@@ -169,6 +182,7 @@ CI runs these, compiles every shader variant, and compiles the engine with the c
 |---|---|
 | [`runtime/`](runtime/) | the engine: `include/ps5lm/flash_engine.hpp` (engine), `src/flash_decode.cpp` (CLI and `--serve`), `shaders/` (GLSL compute), `tools/` (HTTP server, dashboard, pack and quality tools) |
 | [`runtime-qwen4/`](runtime-qwen4/) | the Qwen4-35B-A3B engine (GDDR6-resident, MTP, batched agents, SSD-paged KV): `src/`, `include/ps5lm/`, `shaders/`, `tools/` (server, dashboard, packer) |
+| [`runtime-glm/`](runtime-glm/), [`runtime-ds/`](runtime-ds/) | the GLM-5.3-Flash and DeepSeek-V4.1-Flash engines (same layout as `runtime-qwen4/`) |
 | [`ps5/appliance/`](ps5/appliance/) | boot modes, systemd units, served configuration |
 | [`scripts/`](scripts/) | PC-side sync/build; `scripts/console/`: smoke test, preflight, benchmarks, hardware probes, the low-memory kernel module |
 | [`docs/`](docs/) | design and measurements (start with `ARCHITECTURE.md`) |

@@ -1,0 +1,99 @@
+#version 460
+// window 16: glm_hcx with the mHC pass 1 (sigmoids + 4x4 Sinkhorn, 20 iterations) spread over 16 lanes of subgroup 0 instead
+// of thread 0 alone (~25 of glm_hcx's 31 us/call were that serial chain). Bit-identical to glm_hcx: lane L = element
+// (r = L/4, k = L%4) of the 4x4 matrix; every row / column reduction is rebuilt per lane from subgroup shuffles in the
+// ORIGINAL loop order (k = 0..3 for rows, r = 0..3 for columns) with the same operations, so each lane computes exactly the
+// float sequence thread 0 computed for its element. The collapse + RMSNorm half is glm_hcx's, unchanged.
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "ds_exl3.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC { uint64_t mixes; uint64_t base; uint64_t scale; uint64_t mix; uint64_t h; uint64_t normw;
+                                   uint64_t xa; uint64_t xn; uint n; float eps; float hc_eps; uint iters; } pc;
+shared float red[128];
+shared float pre[4];
+
+void main() {
+    const uint i = gl_LocalInvocationID.x;
+    if (gl_SubgroupID == 0u) {
+        F32 m = F32(pc.mixes), b = F32(pc.base), sc = F32(pc.scale), o = F32(pc.mix);
+        const uint L = gl_SubgroupInvocationID & 15u, r = L >> 2, k = L & 3u;
+        if (gl_SubgroupInvocationID < 4u) {   // the pre / post sigmoids (thread 0 ran j = 0..3 in order; independent per j)
+            const uint j = gl_SubgroupInvocationID;
+            o.v[j] = 1.0 / (1.0 + exp(-(m.v[j] * sc.v[0] + b.v[j]))) + pc.hc_eps;
+            o.v[4u + j] = 2.0 / (1.0 + exp(-(m.v[4u + j] * sc.v[1] + b.v[4u + j])));
+        }
+        float c = m.v[8u + r * 4u + k] * sc.v[2] + b.v[8u + r * 4u + k];
+        // row softmax: mx = max over k in order starting from -1e30, then s = sum of exp in order
+        const uint rb = gl_SubgroupInvocationID & ~3u, cb = gl_SubgroupInvocationID & ~12u;   // row base lane / column base lane
+        float mx = -1e30;
+        [[unroll]] for (uint q = 0u; q < 4u; ++q) mx = max(mx, subgroupShuffle(c, rb + q));
+        c = exp(c - mx);
+        float s = 0.0;
+        [[unroll]] for (uint q = 0u; q < 4u; ++q) s += subgroupShuffle(c, rb + q);
+        c = c / s + pc.hc_eps;
+        // first column normalisation
+        s = 0.0;
+        [[unroll]] for (uint q = 0u; q < 4u; ++q) s += subgroupShuffle(c, cb + 4u * q);
+        c /= s + pc.hc_eps;
+        for (uint it = 1u; it < pc.iters; ++it) {
+            s = 0.0;
+            [[unroll]] for (uint q = 0u; q < 4u; ++q) s += subgroupShuffle(c, rb + q);
+            c /= s + pc.hc_eps;
+            s = 0.0;
+            [[unroll]] for (uint q = 0u; q < 4u; ++q) s += subgroupShuffle(c, cb + 4u * q);
+            c /= s + pc.hc_eps;
+        }
+        if (gl_SubgroupInvocationID < 16u) o.v[8u + L] = c;
+        subgroupMemoryBarrierBuffer();
+        if (gl_SubgroupInvocationID < 4u) pre[gl_SubgroupInvocationID] = o.v[gl_SubgroupInvocationID];   // the stored floats
+    }
+    barrier();
+    float ss = 0.0;
+#ifndef HCX_SERIAL_LOADS
+    // 2026-11-18: one workgroup walks n = 4096 in 32 steps; each step was one full global-load latency (the loads of step
+    // k + 128 were only issued after step k's math). 8 steps' loads in flight first, then the SAME per-thread math in the
+    // same k order: bit-identical, ~8x fewer latency rounds (29.6 us/call, 90 calls/token).
+    uint k0 = i;
+    for (; k0 + 7u * 128u < pc.n; k0 += 8u * 128u) {
+        vec4 hv[8];
+        [[unroll]] for (uint u = 0u; u < 8u; ++u) {
+            const uint k = k0 + u * 128u;
+            hv[u] = vec4(F32(pc.h).v[k], F32(pc.h).v[pc.n + k], F32(pc.h).v[2u * pc.n + k], F32(pc.h).v[3u * pc.n + k]);
+        }
+        [[unroll]] for (uint u = 0u; u < 8u; ++u) {
+            float y = 0.0;
+            y += pre[0] * hv[u].x; y += pre[1] * hv[u].y; y += pre[2] * hv[u].z; y += pre[3] * hv[u].w;
+            const float x = bf16r(y);
+            F32(pc.xa).v[k0 + u * 128u] = x;
+            ss += x * x;
+        }
+    }
+    for (uint k = k0; k < pc.n; k += 128u) {
+#else
+    for (uint k = i; k < pc.n; k += 128u) {   // op 2: y = bf16(sum_c pre[c] h[c][k]); op 1's sum of squares of the stored y
+#endif
+        float y = 0.0;
+        [[unroll]] for (uint c = 0u; c < 4u; ++c) y += pre[c] * F32(pc.h).v[c * pc.n + k];
+        const float x = bf16r(y);
+        F32(pc.xa).v[k] = x;
+        ss += x * x;
+    }
+    ss = subgroupAdd(ss);
+    if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = ss;
+    barrier();
+    float tot = 0.0;
+    for (uint k = 0u; k < gl_NumSubgroups; ++k) tot += red[k];
+    const float r = inversesqrt(tot / float(pc.n) + pc.eps);
+    uint k1 = i;
+#ifndef HCX_SERIAL_LOADS
+    for (; k1 + 7u * 128u < pc.n; k1 += 8u * 128u) {   // same: 8 steps' loads in flight (own xa writes: same thread, same k)
+        float xv[8], wv[8];
+        [[unroll]] for (uint u = 0u; u < 8u; ++u) { xv[u] = F32(pc.xa).v[k1 + u * 128u]; wv[u] = F32(pc.normw).v[k1 + u * 128u]; }
+        [[unroll]] for (uint u = 0u; u < 8u; ++u) F32(pc.xn).v[k1 + u * 128u] = bf16r(wv[u] * (xv[u] * r));
+    }
+#endif
+    for (uint k = k1; k < pc.n; k += 128u) {
+        const float x = F32(pc.xa).v[k];
+        F32(pc.xn).v[k] = bf16r(F32(pc.normw).v[k] * (x * r));
+    }
+}

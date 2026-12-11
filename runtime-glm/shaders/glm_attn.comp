@@ -1,0 +1,204 @@
+#version 460
+// GLM-5.3-Flash absorbed MLA attention (fork of ds_attn.comp, specialized): bf16 latent rows (512 x bf16 = 1 KB per
+// position: the reference latent is the bf16 kv_a_layernorm output, so the cache is exact), NoPE, no sink. One query per
+// workgroup row y (decode y = 0; prefill y = token), its index list at idx + y * istride (entries 0x40000000 | position,
+// from glm_idx SELECT or the dense list), length ntab[y]. The list is walked in 64-entry blocks in its order; online
+// softmax in f32, exp values cast to bf16 for P.V (ds_attn numerics). 256 threads per head: scores 4 lanes per key
+// (128 dims each), P.V each thread owns output dims 2t, 2t+1. Grid (64 heads, tokens).
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(local_size_x = 256) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32 { uint v[]; };
+layout(push_constant) uniform PC { uint64_t q; uint64_t ring; uint64_t ckv; uint64_t idx; uint64_t sink; uint64_t outp;
+                                   uint nidx; float scale; uint64_t chunk; uint64_t ntab; uint istride; uint pad; } pc;
+float bf16r(float x) { uint u = floatBitsToUint(x); u += 0x7FFFu + ((u >> 16) & 1u); return uintBitsToFloat(u & 0xFFFF0000u); }
+#if KVQ == 4
+// KVQ 4: rotated int4 rows (glm_rowpack KVQ 4, 272 B): the query is rotated by the same orthonormal 512-point
+// Walsh-Hadamard (q . k unchanged), scores = step x (q' . (code - 7.5)), P.V accumulates in the rotated basis and the
+// output is rotated back (the transform is its own inverse) before the bf16 store
+const uint ROWB = 272u;
+shared float rstep[64];
+#elif defined(KVQ)
+// KVQ 8: int8 rows (glm_rowpack KVQ): 512 codes | f32 step, 528 B; scores = step x (q . codes), P.V = step x codes
+const uint ROWB = 528u;
+shared float rstep[64];
+#else
+const uint ROWB = 1024u;
+#endif
+shared float qs[512];
+shared float sc[64];
+shared float ps[64];
+shared uint rows[64];
+shared float red[8];
+
+#ifdef KVQ
+// C5 window: a position within 128 of the query is read exact (bf16): from the chunk's own f32 latent rows (prefill:
+// pc.sink = their address, positions >= p0) or the window ring (pc.ring, bf16, pos & 127). pc.chunk = address of p0 (the
+// position of token 0 of the batch: decode = the token's own position).
+shared float qn[512];      // the query in the cache basis (q4: unrotated)
+shared uint rwin[64];
+uint64_t win_addr(uint pos, uint qpos, uint p0, out bool f32row) {
+    f32row = false;
+    if (pos + 128u <= qpos) return 0ul;
+    if (pc.sink != 0ul && pos >= p0) { f32row = true; return pc.sink + uint64_t(pos - p0) * 2048ul; }
+    return pc.ring + uint64_t(pos & 127u) * 1024ul;
+}
+float winv(uint64_t a, bool f32row, uint d) {
+    if (f32row) return F32(a).v[d];
+    const uint w = U32(a).v[d >> 1];
+    return uintBitsToFloat((d & 1u) == 0u ? w << 16 : w & 0xFFFF0000u);
+}
+#endif
+void main() {
+    const uint t = gl_LocalInvocationID.x, h = gl_WorkGroupID.x, ty = gl_WorkGroupID.y;
+#ifdef KVQ
+    const uint p0 = U32(pc.chunk).v[0], qpos = p0 + ty;
+#endif
+    const uint64_t Q = pc.q + uint64_t(ty) * 32768ul * 4ul, O = pc.outp + uint64_t(ty) * 32768ul * 4ul;
+    const uint64_t IX = pc.idx + uint64_t(ty) * pc.istride * 4ul;
+    const uint nidx = pc.ntab != 0ul ? U32(pc.ntab).v[ty] : pc.nidx;
+    qs[t] = F32(Q).v[h * 512u + t];
+    qs[t + 256u] = F32(Q).v[h * 512u + t + 256u];
+#ifdef KVQ
+    qn[t] = qs[t]; qn[t + 256u] = qs[t + 256u];
+    float aw0 = 0.0, aw1 = 0.0;   // window rows' P.V (cache basis)
+#endif
+#if KVQ == 4
+    for (uint hh = 1u; hh < 512u; hh <<= 1u) {
+        barrier();
+        for (uint e = t; e < 512u; e += 256u) if ((e & hh) == 0u) { const float a = qs[e], b = qs[e + hh]; qs[e] = a + b; qs[e + hh] = a - b; }
+    }
+    barrier();
+    qs[t] *= 0.04419417382415922; qs[t + 256u] *= 0.04419417382415922;
+#endif
+    float acc0 = 0.0, acc1 = 0.0;
+    float smax = -1e30, ssum = 0.0;
+    barrier();
+    const uint j = t >> 2, part = t & 3u;
+    for (uint b0 = 0u; b0 < nidx; b0 += 64u) {
+        const uint e = b0 + j;
+        const uint id = e < nidx ? U32(IX).v[e] : 0x80000000u;
+        const bool valid = (id & 0x80000000u) == 0u;
+        float dsum = 0.0;
+#ifdef KVQ
+        bool wf = false;
+        const uint64_t wa = valid ? win_addr(id & 0x1FFFFFFFu, qpos, p0, wf) : 0ul;
+        if (part == 0u) rwin[j] = wa != 0ul ? (wf ? 2u : 1u) : 0u;
+        if (wa != 0ul) {
+            for (uint d = 0u; d < 128u; ++d) dsum += qn[part * 128u + d] * winv(wa, wf, part * 128u + d);
+        } else
+#endif
+        if (valid) {
+#if KVQ == 4
+            const uint64_t rb = pc.ckv + uint64_t(id & 0x1FFFFFFFu) * uint64_t(ROWB);
+            U32 r = U32(rb + uint64_t(part) * 64ul);
+            for (uint d = 0u; d < 16u; ++d) {
+                const uint w = r.v[d];
+                const uint o = part * 128u + 8u * d;
+                for (uint q = 0u; q < 8u; ++q) dsum += qs[o + q] * (float((w >> (4u * q)) & 15u) - 7.5);
+            }
+            const float st = F32(rb + 256ul).v[0];
+            dsum *= st;
+            if (part == 0u) rstep[j] = st;
+#elif defined(KVQ)
+            const uint64_t rb = pc.ckv + uint64_t(id & 0x1FFFFFFFu) * uint64_t(ROWB);
+            U32 r = U32(rb + uint64_t(part) * 128ul);
+            for (uint d = 0u; d < 32u; ++d) {
+                const int w = int(r.v[d]);
+                const uint o = part * 128u + 4u * d;
+                dsum += qs[o] * float(bitfieldExtract(w, 0, 8)) + qs[o + 1u] * float(bitfieldExtract(w, 8, 8)) +
+                        qs[o + 2u] * float(bitfieldExtract(w, 16, 8)) + qs[o + 3u] * float(bitfieldExtract(w, 24, 8));
+            }
+            const float st = F32(rb + 512ul).v[0];
+            dsum *= st;
+            if (part == 0u) rstep[j] = st;
+#else
+            U32 r = U32(pc.ckv + uint64_t(id & 0x1FFFFFFFu) * uint64_t(ROWB) + uint64_t(part) * 256ul);
+            for (uint d = 0u; d < 64u; ++d) {
+                const uint w = r.v[d];
+                dsum += qs[part * 128u + 2u * d] * uintBitsToFloat(w << 16);   // one add per product: ds_attn's order
+                dsum += qs[part * 128u + 2u * d + 1u] * uintBitsToFloat(w & 0xFFFF0000u);
+            }
+#endif
+        }
+        dsum += subgroupShuffleXor(dsum, 1u);
+        dsum += subgroupShuffleXor(dsum, 2u);
+        if (part == 0u) { sc[j] = valid ? dsum * pc.scale : -1.0 / 0.0; rows[j] = valid ? id : 0x80000000u; }
+        barrier();
+        float m = t < 64u ? sc[t] : -1.0 / 0.0;
+        m = subgroupMax(m);
+        if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = m;
+        barrier();
+        float bm = red[0];
+        for (uint s = 1u; s < gl_NumSubgroups; ++s) bm = max(bm, red[s]);
+        const float nmax = max(smax, bm);
+        const float scl = exp(smax - nmax);
+        float p = 0.0;
+        if (t < 64u) { p = exp(sc[t] - nmax); ps[t] = bf16r(p); }
+        barrier();
+        float bs = subgroupAdd(p);
+        barrier();
+        if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = bs;
+        barrier();
+        float tot = 0.0;
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) tot += red[s];
+        ssum = ssum * scl + tot;
+        smax = nmax;
+        acc0 *= scl; acc1 *= scl;
+#ifdef KVQ
+        aw0 *= scl; aw1 *= scl;
+#endif
+        const uint nb = min(64u, nidx - b0);
+        for (uint k = 0u; k < nb; ++k) {
+            const uint rid = rows[k];
+            if ((rid & 0x80000000u) != 0u) continue;
+#ifdef KVQ
+            if (rwin[k] != 0u) {
+                bool wf = false;
+                const uint64_t wa = win_addr(rid & 0x1FFFFFFFu, qpos, p0, wf);
+                aw0 += ps[k] * winv(wa, wf, 2u * t);
+                aw1 += ps[k] * winv(wa, wf, 2u * t + 1u);
+                continue;
+            }
+#endif
+#if KVQ == 4
+            const uint w = U32(pc.ckv + uint64_t(rid & 0x1FFFFFFFu) * uint64_t(ROWB)).v[t >> 2];
+            const uint sh = (t & 3u) * 8u;
+            const float pk = ps[k] * rstep[k];
+            acc0 += pk * (float((w >> sh) & 15u) - 7.5);
+            acc1 += pk * (float((w >> (sh + 4u)) & 15u) - 7.5);
+#elif defined(KVQ)
+            const int w = int(U32(pc.ckv + uint64_t(rid & 0x1FFFFFFFu) * uint64_t(ROWB)).v[t >> 1]);
+            const int sh = int(t & 1u) * 16;
+            const float pk = ps[k] * rstep[k];
+            acc0 += pk * float(bitfieldExtract(w, sh, 8));
+            acc1 += pk * float(bitfieldExtract(w, sh + 8, 8));
+#else
+            const uint w = U32(pc.ckv + uint64_t(rid & 0x1FFFFFFFu) * uint64_t(ROWB)).v[t];
+            acc0 += ps[k] * uintBitsToFloat(w << 16);
+            acc1 += ps[k] * uintBitsToFloat(w & 0xFFFF0000u);
+#endif
+        }
+        barrier();
+    }
+#if KVQ == 4
+    barrier();
+    qs[2u * t] = acc0 / ssum; qs[2u * t + 1u] = acc1 / ssum;   // back from the rotated basis
+    for (uint hh = 1u; hh < 512u; hh <<= 1u) {
+        barrier();
+        for (uint e = t; e < 512u; e += 256u) if ((e & hh) == 0u) { const float a = qs[e], b = qs[e + hh]; qs[e] = a + b; qs[e + hh] = a - b; }
+    }
+    barrier();
+    F32(O).v[h * 512u + 2u * t] = bf16r(qs[2u * t] * 0.04419417382415922 + aw0 / ssum);
+    F32(O).v[h * 512u + 2u * t + 1u] = bf16r(qs[2u * t + 1u] * 0.04419417382415922 + aw1 / ssum);
+#elif defined(KVQ)
+    F32(O).v[h * 512u + 2u * t] = bf16r((acc0 + aw0) / ssum);
+    F32(O).v[h * 512u + 2u * t + 1u] = bf16r((acc1 + aw1) / ssum);
+#else
+    F32(O).v[h * 512u + 2u * t] = bf16r(acc0 / ssum);
+    F32(O).v[h * 512u + 2u * t + 1u] = bf16r(acc1 / ssum);
+#endif
+}

@@ -1,0 +1,58 @@
+#version 460
+// GLM-5.3-Flash router top-k on the GPU (Glm5NextTextTopkRouter, modeling L158-183): s = sigmoid(logits) (fp32), rank by
+// s + e_score_correction_bias, n_group 1. One wave64, E = 288 (5 per lane). Writes the mailbox the flash-engine host
+// reads: ids[16] sorted by selection score, w[16] = the RAW sigmoid s of each id (the host renormalises over the kept
+// set and applies x 2.5 after its cache-aware choice), then seq last. TWO: workgroup 1 = the depth-1 predictor
+// (logits2 with layer l+1's bias -> mail2, seq2) in the same dispatch.
+#include "common.glsl"
+#extension GL_KHR_shader_subgroup_ballot : require
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer Mail { uint ids[16]; float w[16]; uint seq; };
+#ifdef TWO
+layout(push_constant) uniform PC { uint64_t logits_a; uint64_t mail_a; uint n_exp; uint k; uint seq_a; uint pad; uint64_t logits2; uint64_t mail2; uint seq2; uint pad2; uint64_t bias_a; uint64_t bias2; } pc;
+#else
+layout(push_constant) uniform PC { uint64_t logits; uint64_t mail; uint n_exp; uint k; uint seq; uint pad; uint64_t bias; } pc;
+#endif
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+#ifdef TWO
+    const bool second = gl_WorkGroupID.x == 1u;
+    const uint64_t pc_logits = second ? pc.logits2 : pc.logits_a, pc_mail = second ? pc.mail2 : pc.mail_a, pc_bias = second ? pc.bias2 : pc.bias_a;
+    const uint pc_seq = second ? pc.seq2 : pc.seq_a;
+    const bool raw = (second ? pc.pad2 : pc.pad) != 0u;
+#else
+    const uint64_t pc_logits = pc.logits, pc_mail = pc.mail, pc_bias = pc.bias;
+    const uint pc_seq = pc.seq;
+    const bool raw = pc.pad != 0u;
+#endif
+    float sel[5], sg[5], rl[5];
+    F32 Lg = F32(pc_logits);
+    F32 B = F32(pc_bias);
+    [[unroll]] for (uint i = 0u; i < 5u; ++i) {
+        const uint ix = lane + 64u * i;
+        if (ix < pc.n_exp) {
+            const float s = 1.0 / (1.0 + exp(-Lg.v[ix]));
+            sg[i] = s;
+            rl[i] = Lg.v[ix];
+            sel[i] = s + B.v[ix];
+        } else { sg[i] = 0.0; rl[i] = 0.0; sel[i] = -1e30; }
+    }
+    float wk[16];
+    uint idk[16];
+    for (uint k = 0u; k < pc.k; ++k) {
+        float best = -1e30, bs = 0.0;
+        uint bi = 0xFFFFFFFFu;
+        [[unroll]] for (uint i = 0u; i < 5u; ++i) if (sel[i] > best) { best = sel[i]; bi = lane + 64u * i; bs = raw ? rl[i] : sg[i]; }
+        const float gb = subgroupMax(best);
+        const uint gi = subgroupMin(best == gb ? bi : 0xFFFFFFFFu);   // ties -> the lower expert id
+        [[unroll]] for (uint i = 0u; i < 5u; ++i) if (lane + 64u * i == gi) sel[i] = -1e30;
+        idk[k] = gi;
+        wk[k] = subgroupMax(bi == gi ? bs : -1e30);
+    }
+    if (lane == 0u) {
+        Mail M = Mail(pc_mail);
+        for (uint k = 0u; k < pc.k; ++k) { M.ids[k] = idk[k]; M.w[k] = wk[k]; }
+        memoryBarrierBuffer();
+        M.seq = pc_seq;
+    }
+}

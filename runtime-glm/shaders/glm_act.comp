@@ -1,0 +1,42 @@
+#version 460
+// GLM expert activation per 128-block of the 2048 intermediate (fork of ds_act.comp). Numerics of
+// Glm5NextTextExperts.forward (modeling_glm5_next L120-142): gate, up = bf16 linear outputs; gate <= 10,
+// -10 <= up <= 10; h = bf16(silu(gate) * up); NO activation quant, and the routing weight is applied AFTER down
+// (glm_combine), not here. hd = H128(h * suh_down) (down's transformed input).
+// Grid (16, nexp), 128 threads. pre layout [e][2][2048], hd layout [e][2048].
+#include "glm_exl3.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC { uint64_t pre; uint64_t slots; uint64_t hd; uint64_t wt; } pc;
+shared float sg[128], su[128];
+float bf16r(float x) { uint u = floatBitsToUint(x); u += 0x7FFFu + ((u >> 16) & 1u); return uintBitsToFloat(u & 0xFFFF0000u); }
+void main() {
+    const uint i = gl_LocalInvocationID.x, b = gl_WorkGroupID.x, e = gl_WorkGroupID.y;
+    const uint64_t sa = U64(pc.slots).v[e];
+    if (sa == 0ul) return;
+    const uint n = b * 128u + i;
+    float g = F32(pc.pre).v[e * 2u * GLM_FFN + n], u = F32(pc.pre).v[e * 2u * GLM_FFN + GLM_FFN + n];
+    sg[i] = g; su[i] = u;
+    barrier();
+    [[unroll]] for (uint h = 1u; h < 128u; h <<= 1) {
+        const float og = sg[i ^ h], ou = su[i ^ h];
+        barrier();
+        g = (i & h) == 0u ? g + og : og - g;
+        u = (i & h) == 0u ? u + ou : ou - u;
+        sg[i] = g; su[i] = u;
+        barrier();
+    }
+    g = min(bf16r(g * RSQRT128 * float(H16(sa + GLM_G_SVH).v[n])), GLM_SWIGLU_LIMIT);
+    u = clamp(bf16r(u * RSQRT128 * float(H16(sa + GLM_U_SVH).v[n])), -GLM_SWIGLU_LIMIT, GLM_SWIGLU_LIMIT);
+    const float hv = bf16r(g / (1.0 + exp(-g)) * u);
+    float v = hv * float(H16(sa + GLM_D_SUH).v[n]);
+    sg[i] = v;
+    barrier();
+    [[unroll]] for (uint h = 1u; h < 128u; h <<= 1) {
+        const float o = sg[i ^ h];
+        barrier();
+        v = (i & h) == 0u ? v + o : o - v;
+        sg[i] = v;
+        barrier();
+    }
+    F32(pc.hd).v[e * GLM_FFN + n] = v * RSQRT128;
+}

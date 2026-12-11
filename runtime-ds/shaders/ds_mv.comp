@@ -1,0 +1,46 @@
+#version 460
+// S36 exact-weight matvecs for the small DS tensors taken byte-exact from DeepSeek's release (fetch_src_exact.py).
+// One workgroup (256 threads) per output row. y[n] = sum_k W[n][k] * x[k], f32 accumulation.
+//  FMT 0: W bf16 [N][K]                 (router, compressor, indexer wk / weights_proj)
+//  FMT 1: W E4M3 [N][K] * E8M0 scale [ceil(N/32)][ceil(K/32)]   (Engram wkv)
+//  OUT 0: f32 out (router, ratio-2 compressor: promoted to fp32);  OUT 1: bf16-rounded out
+#include "ds_exl3.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint64_t w; uint64_t s; uint64_t x; uint64_t y; uint K; uint fmt; uint outm; uint pad; uint xs; uint ys; } pc;
+// S36 batch: token = gl_WorkGroupID.y, x at x + y*xs floats, out at y + y*ys floats
+// bytes / halves read through 32-bit words (bases are 256-byte aligned)
+uint byte_at(uint64_t base, uint64_t i) { return (U32(base + ((i >> 2) << 2)).v[0] >> (uint(i & 3ul) * 8u)) & 0xFFu; }
+uint half_at(uint64_t base, uint64_t i) { return (U32(base + ((i >> 1) << 2)).v[0] >> (uint(i & 1ul) * 16u)) & 0xFFFFu; }
+shared float red[8];
+
+float e4m3(uint b) {
+    const uint s = (b >> 7) & 1u, e = (b >> 3) & 15u, m = b & 7u;
+    float v = e == 0u ? float(m) * 0.001953125 : uintBitsToFloat(((e + 120u) << 23) | (m << 20));
+    return s != 0u ? -v : v;
+}
+
+void main() {
+    // S36: one 32-lane subgroup per output row, 8 rows per workgroup (grid = N / 8)
+    const uint lane = gl_SubgroupInvocationID, n = gl_WorkGroupID.x * 8u + gl_SubgroupID, ty = gl_WorkGroupID.y;
+    const uint64_t X = pc.x + uint64_t(ty) * pc.xs * 4ul;
+    float acc = 0.0;
+    if (pc.fmt == 0u) {
+        const uint64_t row = pc.w + uint64_t(n) * pc.K * 2u;
+        for (uint k2 = lane; k2 < pc.K / 2u; k2 += 32u) {
+            const uint wd = U32(row).v[k2];
+            const vec2 xv = V2(X).v[k2];
+            acc += uintBitsToFloat(wd << 16) * xv.x + uintBitsToFloat(wd & 0xFFFF0000u) * xv.y;
+        }
+    } else {
+        const uint kb = (pc.K + 31u) / 32u;
+        const uint64_t row = pc.w + uint64_t(n) * pc.K;
+        for (uint k4 = lane; k4 < pc.K / 4u; k4 += 32u) {
+            const uint wd = U32(row).v[k4];
+            const float sc = uintBitsToFloat(byte_at(pc.s, uint64_t((n / 32u) * kb + (k4 * 4u) / 32u)) << 23);
+            const vec4 xv = vec4(V2(X).v[k4 * 2u], V2(X).v[k4 * 2u + 1u]);
+            acc += sc * (e4m3(wd & 0xFFu) * xv.x + e4m3((wd >> 8) & 0xFFu) * xv.y + e4m3((wd >> 16) & 0xFFu) * xv.z + e4m3(wd >> 24) * xv.w);
+        }
+    }
+    acc = subgroupAdd(acc);
+    if (lane == 0u) F32(pc.y + uint64_t(ty) * pc.ys * 4ul).v[n] = pc.outm == 1u ? bf16r(acc) : acc;
+}

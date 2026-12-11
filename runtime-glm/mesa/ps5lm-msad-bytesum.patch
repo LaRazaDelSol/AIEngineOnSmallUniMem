@@ -1,0 +1,12 @@
+--- a/src/compiler/nir/nir_opt_algebraic.py	2026-11-11 11:03:52.000000000 -0500
++++ b/src/compiler/nir/nir_opt_algebraic.py	2026-11-17 23:21:57.031172554 -0500
+@@ -463,6 +463,9 @@
+ 
+ optimizations.extend([
+    (('sdot_4x8_iadd', a, b, c), ('iadd', sdot_4x8_a_b, c), '!options->has_sdot_4x8'),
++   # ps5lm (PS5 GFX1013, no dot4): a byte sum = one v_msad_u8. msad(a, 0, c) adds |a_i - 0| for the non-zero bytes of a
++   # = sum(a_i) + c exactly (wraps mod 2^32 like udot_4x8_uadd). EXL3 trellis decode: 3 SDWA adds -> 1 VALU per weight.
++   (('udot_4x8_uadd', a, 0x01010101, c), ('msad_4x8', a, 0, c), 'options->has_msad && !options->has_udot_4x8'),
+    (('udot_4x8_uadd', a, b, c), ('iadd', udot_4x8_a_b, c), '!options->has_udot_4x8'),
+    (('sudot_4x8_iadd', a, b, c), ('iadd', sudot_4x8_a_b, c), '!options->has_sudot_4x8'),
+    (('sdot_2x16_iadd', a, b, c), ('iadd', sdot_2x16_a_b, c), '!options->has_dot_2x16'),

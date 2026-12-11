@@ -1,0 +1,325 @@
+#version 460
+// GLM-5.3-Flash DSA indexer (modeling_glm5_next L775-1010; docs/GLM53-KERNEL-SPECS.md section 5), one kernel per MODE.
+// Per DSA layer: a ring of RKR 512-byte rows [k_norm(wk x) bf16 x 128 | compress_gate x bf16 x 128]; pooled keys per
+// 4-token pool (anchored at position 0: the engine has no padding), fp32 x 128, written when the pool's last token lands.
+//   MODE 0 PREP   rows of T tokens: src = [wk x (128) | gate x (128)] bf16-valued f32 per token (stride sstr floats);
+//                 k = LayerNorm(eps 1e-6, weight + bias) -> bf16; row -> cache[pos0 + t]. Grid (T), 128 threads.
+//   MODE 1 POOL   every pool p whose last token 4p+3 lies in [pos0, pos0 + T): logits = gate_t + ape[t] (fp32),
+//                 softmax over the 4 tokens per channel, probs cast to bf16 (L1002), key = sum_t prob_t k_t. Grid (T/4 + 1).
+//   MODE 2 SCORE  queries t < T (<= 32, positions pos0 + t) over their complete pools P_t = (pos + 1) / 4: score[t][p] =
+//                 sum_h w_h / sqrt(32) * relu(q_h . key_p / sqrt(128)). q [32][128], w [32] bf16-valued. Grid (ceil(Pmax / 256)).
+//   MODE 3 SELECT query t: P <= 512 -> every visible position (dense, exact); else the 512 best pools (exact k-th value by
+//                 radix select over order-preserving keys of the score bits (scores can be negative), ties to the lower pool) in pool order, 4 positions each, then the
+//                 incomplete tail (<= 3 tokens incl. the query). idx entry = 0x40000000 | position (glm_attn row).
+//                 Count -> cnt[t]. Grid (T), 1024 threads.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_basic : require
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+layout(push_constant) uniform PC {
+    uint64_t a;      // PREP: src | POOL: cache | SCORE: q | SELECT: scores
+    uint64_t b;      // PREP: ln weight (f32) | POOL: ape (f32 [4][128]) | SCORE: head weights | SELECT: idx list
+    uint64_t c;      // PREP: ln bias (f32) | POOL: pooled keys | SCORE: pooled keys | SELECT: counts
+    uint64_t d;      // PREP: cache | SCORE: scores
+    uint64_t pos;    // address of the u32 position of token 0 of the batch
+    uint sa, sb, sd; // strides (floats / words) per token: PREP src | SCORE q, w, scores | SELECT scores, idx
+    uint T;
+} pc;
+// raw rows live in a ring of RKR positions (flash engine S30: only read until their pool is formed, the batch is
+// <= the prefill chunk + 3): the ring sits in the recurrent-state region, so snapshots / resume points carry it
+const uint RKR = 2048u;
+float bf16r(float x) { uint u = floatBitsToUint(x); u += 0x7FFFu + ((u >> 16) & 1u); return uintBitsToFloat(u & 0xFFFF0000u); }
+uint bfbits(float x) { return floatBitsToUint(bf16r(x)) >> 16; }
+float bfval(uint h) { return uintBitsToFloat(h << 16); }
+
+#if MODE == 0
+layout(local_size_x = 128) in;
+shared float red[4];
+void main() {
+    const uint c = gl_LocalInvocationID.x, t = gl_WorkGroupID.x;
+    const uint pos = U32(pc.pos).v[0] + t;
+    const uint64_t src = pc.a + uint64_t(t) * pc.sa * 4ul;
+    const float x = F32(src).v[c], g = F32(src).v[128u + c];
+    float s = subgroupAdd(x);
+    if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = s;
+    barrier();
+    float mean = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) mean += red[i];
+    mean /= 128.0;
+    barrier();
+    const float dx = x - mean;
+    s = subgroupAdd(dx * dx);
+    if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = s;
+    barrier();
+    float var = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) var += red[i];
+    var /= 128.0;
+    const float k = bf16r(dx * inversesqrt(var + 1e-6) * F32(pc.b).v[c] + F32(pc.c).v[c]);
+    // row: 128 + 128 bf16 = 64 + 64 words; thread pairs pack one word each
+    const uint kh = bfbits(k), gh = bfbits(g);
+    const uint kn = subgroupShuffleXor(kh, 1u), gn = subgroupShuffleXor(gh, 1u);
+    if ((c & 1u) == 0u) {
+        U32 row = U32(pc.d + uint64_t(pos & (RKR - 1u)) * 512ul);
+        row.v[c >> 1] = kh | (kn << 16);
+        row.v[64u + (c >> 1)] = gh | (gn << 16);
+    }
+}
+#elif MODE == 1
+layout(local_size_x = 128) in;
+#ifdef PKQ
+shared float pred[4];
+shared uint pq[128];
+#endif
+void main() {
+    const uint c = gl_LocalInvocationID.x;
+    const uint pos0 = U32(pc.pos).v[0];
+    const uint p = pos0 / 4u + gl_WorkGroupID.x;
+    if (4u * p + 3u >= pos0 + pc.T) return;
+    float lg[4], kv[4], m = -1e30;
+    for (uint t = 0u; t < 4u; ++t) {
+        U32 row = U32(pc.a + uint64_t((4u * p + t) & (RKR - 1u)) * 512ul);
+        const uint kw = row.v[c >> 1], gw = row.v[64u + (c >> 1)];
+        const uint sh = (c & 1u) * 16u;
+        kv[t] = bfval((kw >> sh) & 0xFFFFu);
+        lg[t] = bfval((gw >> sh) & 0xFFFFu) + F32(pc.b).v[t * 128u + c];
+        m = max(m, lg[t]);
+    }
+    float z = 0.0;
+    for (uint t = 0u; t < 4u; ++t) { lg[t] = exp(lg[t] - m); z += lg[t]; }
+    float key = 0.0;
+    for (uint t = 0u; t < 4u; ++t) key += bf16r(lg[t] / z) * kv[t];
+#ifdef PKQ
+    // plan C4: int8 pooled key, symmetric step absmax / 127 per pool: codes 128 B | f32 step | pad = 192 B per pool
+    const float pm = subgroupMax(abs(key));
+    if (gl_SubgroupInvocationID == 0u) pred[gl_SubgroupID] = pm;
+    barrier();
+    float am = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) am = max(am, pred[i]);
+    const float st = am > 0.0 ? am / 127.0 : 1.0;
+    pq[c] = uint(int(clamp(round(key / st), -127.0, 127.0))) & 255u;
+    barrier();
+    const uint64_t prow = pc.c + uint64_t(p) * 192ul;
+    if (c < 32u) U32(prow).v[c] = pq[4u * c] | (pq[4u * c + 1u] << 8) | (pq[4u * c + 2u] << 16) | (pq[4u * c + 3u] << 24);
+    if (c == 32u) F32(prow + 128ul).v[0] = st;
+#else
+    F32(pc.c).v[p * 128u + c] = key;
+#endif
+}
+#elif MODE == 2 && defined(SCORE2)
+// 2026-11-18 prefill SCORE: MODE 2 ran one thread per pool with the group's 32 queries in a loop, i.e. ceil(P / 256)
+// workgroups (8 at 7.5k context) on a 36-CU GPU: 8.8 ms per call, a third of the 7.5k prefill. Here one workgroup per
+// 64 pools x 2 queries (grid (ceil(Pq / 64), ceil(T / 2)), sized by the host from the group's positions): 4 adjacent
+// lanes per pool split the 32 heads (8 each, key in registers), both queries' q / w in LDS (broadcast reads), the head
+// quarters summed with two subgroup shuffles. Same per-head dot product (j order); the head sum order differs
+// (quarters, then pairs) -> not bit-identical to MODE 2 (only near-tied pool selections can move).
+layout(local_size_x = 256) in;
+shared vec4 qs[2][32 * 32];
+shared float ws[2][32];
+void main() {
+    const uint i = gl_LocalInvocationID.x;
+    const uint pos0 = U32(pc.pos).v[0];
+    const uint t0 = gl_WorkGroupID.y * 2u;
+    const uint Pmax = (pos0 + min(pc.T, t0 + 2u)) / 4u;   // the last of the two queries sees the most pools
+    const uint pb = gl_WorkGroupID.x * 64u;
+    if (Pmax <= 512u || pb >= Pmax) return;
+    const uint pl = i >> 2u, hq = i & 3u, p = pb + pl;
+    for (uint u = 0u; u < 2u && t0 + u < pc.T; ++u) {
+        const uint64_t q = pc.a + uint64_t(t0 + u) * pc.sa * 4ul;
+        for (uint j = i; j < 32u * 32u; j += 256u)
+            qs[u][j] = vec4(F32(q).v[4u * j], F32(q).v[4u * j + 1u], F32(q).v[4u * j + 2u], F32(q).v[4u * j + 3u]) * 0.08838834764831845;  // / sqrt(128)
+        if (i < 32u) ws[u][i] = F32(pc.b + uint64_t(t0 + u) * pc.sb * 4ul).v[i] * 0.17677669529663687;   // / sqrt(32)
+    }
+    vec4 key[32];
+    if (p < Pmax) {
+#ifdef PKQ
+        const uint64_t prow = pc.c + uint64_t(p) * 192ul;
+        const float st = F32(prow + 128ul).v[0];
+        for (uint j = 0u; j < 32u; ++j) {
+            const int w = int(U32(prow).v[j]);
+            key[j] = vec4(float(bitfieldExtract(w, 0, 8)), float(bitfieldExtract(w, 8, 8)), float(bitfieldExtract(w, 16, 8)), float(bitfieldExtract(w, 24, 8))) * st;
+        }
+#else
+        F32 kp = F32(pc.c + uint64_t(p) * 512ul);
+        for (uint j = 0u; j < 32u; ++j) key[j] = vec4(kp.v[4u * j], kp.v[4u * j + 1u], kp.v[4u * j + 2u], kp.v[4u * j + 3u]);
+#endif
+    }
+    barrier();
+    for (uint u = 0u; u < 2u && t0 + u < pc.T; ++u) {
+        const uint t = t0 + u;
+        float sc = 0.0;
+        if (p < Pmax) {
+            for (uint hh = 0u; hh < 8u; ++hh) {
+                const uint h = hq * 8u + hh;
+                float d = 0.0;
+                for (uint j = 0u; j < 32u; ++j) d += dot(qs[u][h * 32u + j], key[j]);
+                sc += ws[u][h] * max(d, 0.0);
+            }
+        }
+        sc += subgroupShuffleXor(sc, 1u);
+        sc += subgroupShuffleXor(sc, 2u);
+        if (hq == 0u && p < (pos0 + t + 1u) / 4u) F32(pc.d + uint64_t(t) * pc.sd * 4ul).v[p] = sc;   // pools this query sees
+    }
+}
+#elif MODE == 2
+// S33-style tiling: one thread per pool, its key in registers, the queries of the group (pc.T <= 32) staged through LDS
+// two at a time: every pooled key is read once per group instead of once per query. Grid (ceil(Pmax / 256)).
+layout(local_size_x = 256) in;
+shared vec4 qs[2][32 * 32];
+shared float ws[2][32];
+void main() {
+    const uint i = gl_LocalInvocationID.x;
+    const uint pos0 = U32(pc.pos).v[0];
+    const uint Pmax = (pos0 + pc.T) / 4u;   // the group's last query sees the most pools
+    if (Pmax <= 512u || gl_WorkGroupID.x * 256u >= Pmax) return;   // dense below 513 pools: SELECT takes everything
+    const uint p = gl_WorkGroupID.x * 256u + i;
+    vec4 key[32];
+    if (p < Pmax) {
+#ifdef PKQ
+        const uint64_t prow = pc.c + uint64_t(p) * 192ul;
+        const float st = F32(prow + 128ul).v[0];
+        for (uint j = 0u; j < 32u; ++j) {
+            const int w = int(U32(prow).v[j]);
+            key[j] = vec4(float(bitfieldExtract(w, 0, 8)), float(bitfieldExtract(w, 8, 8)), float(bitfieldExtract(w, 16, 8)), float(bitfieldExtract(w, 24, 8))) * st;
+        }
+#else
+        F32 kp = F32(pc.c + uint64_t(p) * 512ul);
+        for (uint j = 0u; j < 32u; ++j) key[j] = vec4(kp.v[4u * j], kp.v[4u * j + 1u], kp.v[4u * j + 2u], kp.v[4u * j + 3u]);
+#endif
+    }
+    for (uint t0 = 0u; t0 < pc.T; t0 += 2u) {
+        barrier();
+        for (uint u = 0u; u < 2u && t0 + u < pc.T; ++u) {
+            const uint64_t q = pc.a + uint64_t(t0 + u) * pc.sa * 4ul;
+            for (uint j = i; j < 32u * 32u; j += 256u)
+                qs[u][j] = vec4(F32(q).v[4u * j], F32(q).v[4u * j + 1u], F32(q).v[4u * j + 2u], F32(q).v[4u * j + 3u]) * 0.08838834764831845;  // / sqrt(128)
+            if (i < 32u) ws[u][i] = F32(pc.b + uint64_t(t0 + u) * pc.sb * 4ul).v[i] * 0.17677669529663687;   // / sqrt(32)
+        }
+        barrier();
+        for (uint u = 0u; u < 2u && t0 + u < pc.T; ++u) {
+            const uint t = t0 + u;
+            if (p >= (pos0 + t + 1u) / 4u) continue;   // pools this query cannot see yet
+            float sc = 0.0;
+            for (uint h = 0u; h < 32u; ++h) {
+                float d = 0.0;
+                for (uint j = 0u; j < 32u; ++j) d += dot(qs[u][h * 32u + j], key[j]);
+                sc += ws[u][h] * max(d, 0.0);
+            }
+            F32(pc.d + uint64_t(t) * pc.sd * 4ul).v[p] = sc;
+        }
+    }
+}
+#else
+layout(local_size_x = 1024) in;
+// order-preserving key of a score's bits: the head weights (weights_proj) can be negative, so a pool score can be < 0;
+// raw float bits as uints rank negatives ABOVE positives (2026-11-17 needle failures). Flip: >= 0 -> set the sign bit,
+// < 0 -> invert all bits: uint order = float order.
+uint skey(uint b) { if (b == 0x80000000u) b = 0u; return (b & 0x80000000u) != 0u ? ~b : (b | 0x80000000u); }   // -0 == +0
+shared uint hist[256];
+shared uint sh_prefix, sh_k, sh_gt;
+shared uint scan[1024];
+shared uint run_sel, run_eq;
+void main() {
+    const uint i = gl_LocalInvocationID.x, t = gl_WorkGroupID.x;
+    const uint qpos = U32(pc.pos).v[0] + t;
+    const uint P = (qpos + 1u) / 4u;
+    U32 S = U32(pc.a + uint64_t(t) * pc.sa * 4ul);
+    U32 IX = U32(pc.b + uint64_t(t) * pc.sb * 4ul);
+    if (P <= 512u || pc.sd != 0u) {   // dense: everything visible (exact; pc.sd = --idx-dense debug)
+        for (uint j = i; j <= qpos; j += 1024u) IX.v[j] = 0x40000000u | j;
+        if (i == 0u) U32(pc.c).v[t] = qpos + 1u;
+        return;
+    }
+    // ---- radix select of the 512th largest score (scores >= 0: the float bits order as uints)
+    if (i == 0u) { sh_prefix = 0u; sh_k = 512u; sh_gt = 0u; }
+    uint mask = 0u;
+    for (int pass = 0; pass < 4; ++pass) {
+        const uint shift = uint(24 - 8 * pass);
+        if (i < 256u) hist[i] = 0u;
+        barrier();
+        const uint prefix = sh_prefix;
+        for (uint j = i; j < P; j += 1024u) {
+            const uint u = skey(S.v[j]);
+            if ((u & mask) == prefix) atomicAdd(hist[(u >> shift) & 255u], 1u);
+        }
+        barrier();
+        if (i == 0u) {
+            uint cum = 0u, k = sh_k, b = 0u;
+            for (int bi = 255; bi >= 0; --bi) {
+                const uint hb = hist[bi];
+                if (cum + hb >= k) { b = uint(bi); break; }
+                cum += hb;
+            }
+            sh_k = k - cum;
+            sh_gt += cum;
+            sh_prefix = prefix | (b << shift);
+        }
+        mask |= 255u << shift;
+        barrier();
+    }
+    const uint thr = sh_prefix, need_eq = 512u - sh_gt;
+    if (i == 0u) { run_sel = 0u; run_eq = 0u; }
+    barrier();
+    // ---- compaction in pool order (ties: the lower pools first)
+#ifndef IDX_LDS_SCAN
+    // 2026-11-18: wave-level prefix sums (subgroupExclusiveAdd = invocation order = pool order) + the 32 wave totals
+    // through LDS: 4 barriers per 1024 pools (the Hillis-Steele LDS scans took ~42; at 60k context ~600 per layer).
+    // Same ranks -> same selection, same order: bit-identical.
+    const uint wv = gl_SubgroupID, nw = gl_NumSubgroups;   // <= 32 (wave32: 32 waves of the 1024 threads)
+    for (uint base = 0u; base < P; base += 1024u) {
+        const uint j = base + i;
+        const uint u = j < P ? skey(S.v[j]) : 0u;
+        const bool gt = j < P && u > thr, eq = j < P && u == thr;
+        const uint eqx = subgroupExclusiveAdd(eq ? 1u : 0u), eqw = subgroupAdd(eq ? 1u : 0u);
+        if (subgroupElect()) scan[wv] = eqw;
+        barrier();
+        uint pre_eq = 0u, eq_tot = 0u;
+        for (uint k = 0u; k < nw; ++k) { const uint c = scan[k]; pre_eq += k < wv ? c : 0u; eq_tot += c; }
+        const uint eq_rank = run_eq + pre_eq + eqx;
+        const bool sel = gt || (eq && eq_rank < need_eq);
+        const uint selx = subgroupExclusiveAdd(sel ? 1u : 0u), selw = subgroupAdd(sel ? 1u : 0u);
+        if (subgroupElect()) scan[32u + wv] = selw;
+        barrier();
+        uint pre_sel = 0u, sel_tot = 0u;
+        for (uint k = 0u; k < nw; ++k) { const uint c = scan[32u + k]; pre_sel += k < wv ? c : 0u; sel_tot += c; }
+        if (sel) {
+            const uint r = run_sel + pre_sel + selx;
+            for (uint q = 0u; q < 4u; ++q) IX.v[4u * r + q] = 0x40000000u | (4u * j + q);
+        }
+        barrier();
+        if (i == 0u) { run_sel += sel_tot; run_eq += eq_tot; }
+        barrier();
+    }
+#else
+    for (uint base = 0u; base < P; base += 1024u) {
+        const uint j = base + i;
+        const uint u = j < P ? skey(S.v[j]) : 0u;
+        const bool gt = j < P && u > thr, eq = j < P && u == thr;
+        scan[i] = eq ? 1u : 0u;
+        barrier();
+        for (uint o = 1u; o < 1024u; o <<= 1) { const uint v = i >= o ? scan[i - o] : 0u; barrier(); scan[i] += v; barrier(); }
+        const uint eq_rank = run_eq + scan[i] - (eq ? 1u : 0u);
+        const bool sel = gt || (eq && eq_rank < need_eq);
+        const uint eq_tot = scan[1023];
+        barrier();
+        scan[i] = sel ? 1u : 0u;
+        barrier();
+        for (uint o = 1u; o < 1024u; o <<= 1) { const uint v = i >= o ? scan[i - o] : 0u; barrier(); scan[i] += v; barrier(); }
+        if (sel) {
+            const uint r = run_sel + scan[i] - 1u;
+            for (uint q = 0u; q < 4u; ++q) IX.v[4u * r + q] = 0x40000000u | (4u * j + q);
+        }
+        const uint sel_tot = scan[1023];
+        barrier();
+        if (i == 0u) { run_sel += sel_tot; run_eq += eq_tot; }
+        barrier();
+    }
+#endif
+    const uint ns = 4u * 512u;
+    for (uint p = 4u * P + i; p <= qpos; p += 1024u) IX.v[ns + (p - 4u * P)] = 0x40000000u | p;   // the incomplete tail
+    if (i == 0u) U32(pc.c).v[t] = ns + (qpos + 1u - 4u * P);
+}
+#endif

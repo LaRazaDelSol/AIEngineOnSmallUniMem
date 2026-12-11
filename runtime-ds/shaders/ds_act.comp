@@ -1,0 +1,35 @@
+#version 460
+// S36 DS expert activation per 128-block of the 2304 intermediate: g = H128(pre_g) * svh_w1, u = H128(pre_u) * svh_w3,
+// model.py Expert numerics: g, u rounded to bf16 (w1/w3 outputs), clamp (u in [-10, 10], g <= 10), h = bf16(wt[e] *
+// silu(g) * u), FP8 per-32 act quant of h (w2 is a quantized linear), hd = H128(h * suh_w2) (down's transformed input).
+// Grid (18, nexp), 128 threads. pre layout [e][2][2304], hd layout [e][2304].
+#include "ds_exl3.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC { uint64_t pre; uint64_t slots; uint64_t hd; uint64_t wt; } pc;
+shared float sg[128], su[128];
+
+void main() {
+    const uint i = gl_LocalInvocationID.x, b = gl_WorkGroupID.x, e = gl_WorkGroupID.y;
+    const uint64_t sa = U64(pc.slots).v[e];
+    if (sa == 0ul) return;
+    const uint n = b * 128u + i;
+    float g = F32(pc.pre).v[e * 2u * DS_FFN + n], u = F32(pc.pre).v[e * 2u * DS_FFN + DS_FFN + n];
+    sg[i] = g; su[i] = u;
+    barrier();
+    [[unroll]] for (uint h = 1u; h < 128u; h <<= 1) {
+        const float og = sg[i ^ h], ou = su[i ^ h];
+        barrier();
+        g = (i & h) == 0u ? g + og : og - g;
+        u = (i & h) == 0u ? u + ou : ou - u;
+        sg[i] = g; su[i] = u;
+        barrier();
+    }
+    g = min(bf16r(g * RSQRT128 * float(H16(sa + DS_W1_SVH).v[n])), DS_SWIGLU_LIMIT);
+    u = clamp(bf16r(u * RSQRT128 * float(H16(sa + DS_W3_SVH).v[n])), -DS_SWIGLU_LIMIT, DS_SWIGLU_LIMIT);
+    float hv = bf16r(F32(pc.wt).v[e] * (g / (1.0 + exp(-g)) * u));
+    const float sq = pow2ceil(max(subgroupMax(abs(hv)), 1e-4) * (1.0 / 448.0));
+    hv = fp8r(clamp(hv / sq, -448.0, 448.0)) * sq;
+    float v = hv * float(H16(sa + DS_W2_SUH).v[n]);
+    DS_HAD128(v, sg, i)
+    F32(pc.hd).v[e * DS_FFN + n] = v * RSQRT128;
+}

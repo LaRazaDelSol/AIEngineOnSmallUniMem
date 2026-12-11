@@ -1,0 +1,16 @@
+#version 460
+// glm_flash prefill: bf16 embedding rows (host-staged, one per token) -> the 4 identical f32 hc streams of each token
+// (modeling L1506) in the layer-major chunk rows (which live in sparse memory the host cannot map). Grid (4096 / 512, T).
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 256) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(push_constant) uniform PC { uint64_t emb; uint64_t h; uint T; uint pad; } pc;
+void main() {
+    const uint t = gl_WorkGroupID.y, d = 2u * (gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x);
+    const uint w = U32(pc.emb + uint64_t(t) * 4096ul * 2ul).v[d >> 1];
+    const float v0 = uintBitsToFloat(w << 16), v1 = uintBitsToFloat(w & 0xFFFF0000u);
+    F32 H = F32(pc.h + uint64_t(t) * 16384ul * 4ul);
+    for (uint c = 0u; c < 4u; ++c) { H.v[c * 4096u + d] = v0; H.v[c * 4096u + d + 1u] = v1; }
+}

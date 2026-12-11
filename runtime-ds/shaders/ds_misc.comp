@@ -1,0 +1,104 @@
+#version 460
+// S36 DS decode, single-workgroup steps.
+//  OP 0 router: logits f32[384] (x.float() . W.float()) -> s = sqrt(softplus(l)); pick top-6 of s + bias; weights = s[idx]
+//        / (sum + 1e-20) * route_scale. out: u32 idx[6] at d, f32 w[6] at d + 32 (host-visible)
+//  OP 1 compressor ratio 2 (decode): kv, score f32[512] -> state[slot]; when the group completes,
+//        y = bf16(sum_s softmax_s(score[s]) * kv[s]) (the caller then applies the compressor RMSNorm). aux = slot | done<<8
+//  OP 2 engram gate per hc copy c (grid 4): key = kv[c*5120..], value = kv[4*5120..]; w = q_w*k_w;
+//        dot = sum(h*w*key) * rsqrt(mean h^2 + eps) * rsqrt(mean key^2 + eps) / sqrt(5120);
+//        g = sigmoid(sign(dot) * sqrt(max(|dot|, 1e-6))); h[c] = bf16(h[c] + g * value)
+#include "ds_exl3.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform PC { uint64_t a; uint64_t b; uint64_t c; uint64_t d; uint op; uint aux; float eps; float fx; } pc;
+// S36 batch: op 0 token = gl_WorkGroupID.y (logits + y*384 floats, out + y*64 bytes); op 2 token = gl_WorkGroupID.y
+// (h + y*20480 floats, kv + y*25600 floats)
+shared float sv[512], sk[384];
+shared float red[8], red2[8], red3[8];
+shared uint redi[8];
+
+void main() {
+    const uint i = gl_LocalInvocationID.x, ty = gl_WorkGroupID.y;
+    const uint64_t RA = pc.a + uint64_t(ty) * 384ul * 4ul, RD = pc.d + uint64_t(ty) * 64ul;
+    const uint64_t GA = pc.a + uint64_t(ty) * 20480ul * 4ul, GB = pc.b + uint64_t(ty) * 25600ul * 4ul;
+    if (pc.op == 0u) {
+        // a = logits, b = bias f32[384], d = out. Scores and selection keys in LDS; thread 0 picks the top 6 from LDS.
+        for (uint e = i; e < 384u; e += 256u) {
+            const float l = F32(RA).v[e];
+            const float sp = l > 20.0 ? l : log(1.0 + exp(l));
+            sv[e] = sqrt(sp);
+            sk[e] = sv[e] + F32(pc.b).v[e];
+        }
+        barrier();
+        // top-6, 6 rounds of a parallel argmax (ties -> lower index); each thread owns e = i and e = i + 256
+        uint idx[6];
+        for (uint k = 0u; k < 6u; ++k) {
+            float bv = sk[i]; uint bi = i;
+            if (i + 256u < 384u && sk[i + 256u] > bv) { bv = sk[i + 256u]; bi = i + 256u; }
+            const float m = subgroupMax(bv);
+            const uint mi = subgroupMin(bv == m ? bi : 0xFFFFFFFFu);
+            if (gl_SubgroupInvocationID == 0u) { red[gl_SubgroupID] = m; redi[gl_SubgroupID] = mi; }
+            barrier();
+            float gm = -1e30; uint gi = 0xFFFFFFFFu;
+            for (uint q = 0u; q < gl_NumSubgroups; ++q)
+                if (red[q] > gm || (red[q] == gm && redi[q] < gi)) { gm = red[q]; gi = redi[q]; }
+            idx[k] = gi;
+            barrier();
+            if (i == 0u) sk[gi] = -1e30;
+            barrier();
+        }
+        if (i == 0u) {
+            float tot = 0.0;
+            for (uint k = 0u; k < 6u; ++k) tot += sv[idx[k]];
+            for (uint k = 0u; k < 6u; ++k) {
+                U32(RD).v[k] = idx[k];
+                F32(RD + 32ul).v[k] = sv[idx[k]] / (tot + 1e-20) * pc.fx;
+            }
+            // T1 mailbox: results first, then the sequence word (aux) the host polls (uncached memory, no fence)
+            memoryBarrierBuffer();
+            U32(RD + 56ul).v[0] = pc.aux;
+        }
+    } else if (pc.op == 1u) {
+        // a = kv f32[512], b = score f32[512], c = state f32[2][2][512] (kv slots, score slots), d = out bf16[512]
+        const uint slot = pc.aux & 0xFFu;
+        for (uint k = i; k < 512u; k += 256u) {
+            F32(pc.c).v[slot * 512u + k] = F32(pc.a).v[k];
+            F32(pc.c).v[1024u + slot * 512u + k] = F32(pc.b).v[k];
+        }
+        if ((pc.aux >> 8) == 0u) return;
+        for (uint k = i; k < 512u; k += 256u) {
+            const float s0 = F32(pc.c).v[1024u + k], s1 = F32(pc.c).v[1536u + k];
+            const float m = max(s0, s1), e0 = exp(s0 - m), e1 = exp(s1 - m), z = e0 + e1;
+            F32(pc.d).v[k] = bf16r(F32(pc.c).v[k] * (e0 / z) + F32(pc.c).v[512u + k] * (e1 / z));
+        }
+    } else if (pc.op == 3u) {
+        // a = kv rows f32[tile][512], b = score rows, c = state (kv slot0, kv slot1, score slot0, score slot1),
+        // d = out latent rows bf16[G][512]; aux = first odd-position local token; group j pools tokens t-1, t (t = aux + 2j),
+        // partner t-1 < 0 -> state slot 0 (the even position just before the tile)
+        const uint j = gl_WorkGroupID.y, t = pc.aux + 2u * j;
+        for (uint k = i; k < 512u; k += 256u) {
+            const float k0 = t == 0u ? F32(pc.c).v[k] : F32(pc.a).v[(t - 1u) * 512u + k];
+            const float s0 = t == 0u ? F32(pc.c).v[1024u + k] : F32(pc.b).v[(t - 1u) * 512u + k];
+            const float k1 = F32(pc.a).v[t * 512u + k], s1 = F32(pc.b).v[t * 512u + k];
+            const float m = max(s0, s1), e0 = exp(s0 - m), e1 = exp(s1 - m), z = e0 + e1;
+            F32(pc.d).v[j * 512u + k] = bf16r(k0 * (e0 / z) + k1 * (e1 / z));
+        }
+    } else if (pc.op == 2u) {
+        // a = h f32[4][5120] (in place), b = kv f32[25600] (bf16-valued), c = qk weights f32[2][4][5120] (q then k)
+        const uint cc = gl_WorkGroupID.x;
+        float sh = 0.0, sk = 0.0, sd = 0.0;
+        for (uint k = i; k < 5120u; k += 256u) {
+            const float h = F32(GA).v[cc * 5120u + k], key = F32(GB).v[cc * 5120u + k];
+            const float w = F32(pc.c).v[cc * 5120u + k] * F32(pc.c).v[20480u + cc * 5120u + k];
+            sh += h * h; sk += key * key; sd += h * w * key;
+        }
+        sh = subgroupAdd(sh); sk = subgroupAdd(sk); sd = subgroupAdd(sd);
+        if (gl_SubgroupInvocationID == 0u) { red[gl_SubgroupID] = sh; red2[gl_SubgroupID] = sk; red3[gl_SubgroupID] = sd; }
+        barrier();
+        float th = 0.0, tk = 0.0, td = 0.0;
+        for (uint k = 0u; k < gl_NumSubgroups; ++k) { th += red[k]; tk += red2[k]; td += red3[k]; }
+        const float dot = td * inversesqrt(th / 5120.0 + pc.eps) * inversesqrt(tk / 5120.0 + pc.eps) * inversesqrt(5120.0);
+        const float g = 1.0 / (1.0 + exp(-(sign(dot) * sqrt(max(abs(dot), 1e-6)))));
+        for (uint k = i; k < 5120u; k += 256u)
+            F32(GA).v[cc * 5120u + k] = bf16r(F32(GA).v[cc * 5120u + k] + g * F32(GB).v[20480u + k]);
+    }
+}

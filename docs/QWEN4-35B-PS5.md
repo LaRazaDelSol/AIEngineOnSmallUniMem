@@ -47,3 +47,35 @@ weights are read once per pass. Only the n-gram table (19.4 GiB, a few KiB per t
 
 Build and run follow the main engine (`docs/ARCHITECTURE.md`); start the engine with `--mode resident` or `--mode hybrid`.
 Run one engine process at a time: two together exhaust the 16 GiB.
+
+## Setup (on the console, after the base setup in the README)
+
+Prerequisites are those of the main engine (Linux on the console, kernel parameters, `ps5lowmem` tier, Vulkan/RADV,
+`liburing`, `shaderc`). Layout assumed by the scripts: sources in `~/ps5lm/src`, model files in `~/ps5lm/qwen4`.
+
+```bash
+# 1. weights (resumable, low-RAM downloader; ~32 GiB for the 2.65 bpw branch)
+bash scripts/console/qwen4_dl.sh 2.65bpw_h4_ng8 ~/ps5lm/qwen4-exl3-265
+
+# 2. repack into the engine layout (experts in 4 KiB slots, trunk, embedding, vision, n-gram symlink)
+python3 runtime-qwen4/tools/pack_qwen4.py ~/ps5lm/qwen4-exl3-265 ~/ps5lm/qwen4 qwen4_265
+
+# 3. build (never while an engine is running: it can OOM the console)
+cmake -S runtime-qwen4 -B ~/ps5lm/build-qwen4 -G Ninja --preset ps5   # or: -DCMAKE_BUILD_TYPE=Release
+cmake --build ~/ps5lm/build-qwen4 --target qwen4_flash_decode qwen4_shaders
+
+# 4. serve: engine on :8081 (OpenAI/Anthropic API), dashboard on :8080
+bash scripts/console/model_switch.sh qwen4-resident
+```
+
+Notes:
+
+- `qwen4-resident` uses the pack from step 2 (K6 trunk). The faster `qwen4-resident-k4` mode needs a trunk requantized
+  to 4 bits (`qwen4_265k4_trunk.safetensors`), which is not published; without it use `qwen4-resident`. `qwen4-hybrid`
+  needs the `3.17bpw_h4_ng8` branch downloaded and packed the same way.
+- The GPU driver is Mesa RADV patched for this console; see `runtime-glm/mesa/` (`build-radv.sh` and the patch). The
+  server's `--vk-icd` defaults to `~/ps5lm/mesa-ps5lm/radeon_icd.json`.
+- `model_switch.sh` also starts the dashboard; it expects `runtime-qwen4/tools/qwen4_dash.py` (or the Rust build in
+  `runtime-qwen4/tools/dash-rs/`). `glm` and the Qwen3.8 modes switch the same way.
+- This setup was written from the scripts and the working console configuration. It has not been replayed on a fresh
+  machine, so expect to adjust paths.

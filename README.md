@@ -38,7 +38,7 @@ How it gets there, in short (details in [`docs/ARCHITECTURE.md`](docs/ARCHITECTU
 
 `runtime-qwen4/` runs [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) entirely out of GDDR6 at 2.65 bpw:
 **87-94 tok/s** for one agent with MTP, **126 tok/s** aggregate across four batched agents, 700-820 tok/s prefill, and
-a 1,048,576-token logical context paged to the SSD (4 agents x 262,144 tokens). Details and measurements:
+a 1,048,576-token logical context paged to the SSD (4 agents x 262,144 tokens). Details, measurements and setup steps:
 [`docs/QWEN4-35B-PS5.md`](docs/QWEN4-35B-PS5.md).
 
 ## GLM-5.3-Flash and DeepSeek-V4.1-Flash (further engines)
@@ -52,7 +52,7 @@ Two more forks of the same engine core, built after the Qwen work:
   closed). Records: [`docs/S36-DSV41-PORT.md`](docs/S36-DSV41-PORT.md), [`docs/S37-DSV41-SPEED-PASS.md`](docs/S37-DSV41-SPEED-PASS.md),
   [`docs/S38-DSV41-FOUR-AXES.md`](docs/S38-DSV41-FOUR-AXES.md).
 
-Some design documents cite internal hand-off notes that are not part of this repository.
+`scripts/console/model_switch.sh` switches between the engines; GLM boot and restart scripts are alongside it. Some design documents cite internal hand-off notes that are not part of this repository.
 
 ## Requirements
 

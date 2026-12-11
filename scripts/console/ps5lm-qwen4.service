@@ -1,0 +1,18 @@
+# /etc/systemd/system/ps5lm-qwen4.service: Qwen4-35B-A3B (qwen4-resident-k4) on every Linux boot
+# (unless ps5lm.ai=0 is explicitly passed), with unified Strata dashboard (:8080) and model switcher.
+[Unit]
+Description=PS5LM Qwen4-35B-A3B (qwen4-resident-k4 :8081 + unified Strata dash :8080)
+ConditionKernelCommandLine=!ps5lm.ai=0
+Wants=network-online.target ps5lowmem.service ps5boost.service ps5fan.service
+After=network-online.target ps5lm-min.service ps5lowmem.service ps5boost.service ps5fan.service
+Conflicts=ps5lm-server.service ps5lm-dash.service ps5lm-glm.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=steam
+ExecStart=/bin/bash /home/steam/qwen4_boot.sh
+TimeoutStartSec=900
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,110 @@
+#version 460
+// qwen4_moe_ops.comp -- Resident GPU-side MoE Hadamard/SwiGLU/Combine ops for Qwen4-35B-A3B (H=2048, I=512).
+// Supports grid.y = nb tokens (tk = gl_WorkGroupID.y) for zero-overhead batched MTP verify!
+// Mode 0 (128 wg x nb): had_in_gu: xh_g[tk,k], xh_u[tk,k] (layout: [tk*8+k, 2048] in separate g/u halves)
+// Mode 1 ( 32 wg x nb): act_had_d: xh_d[tk,k]
+// Mode 2 ( 16 wg x nb): combine:   out[tk] = sh_gate[tk]*sh_out[tk] + sum_k w[tk,k]*(H128(d[tk,k])*d.svh)
+// Mode 3 (  4 wg x nb): sh_act:    c[tk,i] = silu(a[tk,i]) * b[tk,i]
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+#ifndef KH
+#define KH 5
+#endif
+#include "qwen4_exl3.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer U64 { uint64_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer H16 { float16_t v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t pack_base;
+    uint64_t eid_ptr;
+    uint64_t wt_ptr;
+    uint64_t a_ptr;
+    uint64_t b_ptr;
+    uint64_t c_ptr;
+    uint slot_bytes;
+    uint mode;
+} pc;
+
+const float RSQRT128 = 0.08838834764831845;
+shared float s_h[128];
+
+float wht128(uint tid, float v) {
+    s_h[tid] = v;
+    barrier();
+    for (uint step = 1u; step < 128u; step <<= 1u) {
+        uint pair = tid ^ step;
+        float a = s_h[tid];
+        float b = s_h[pair];
+        float r = ((tid & step) == 0u) ? (a + b) : (b - a);
+        barrier();
+        s_h[tid] = r;
+        barrier();
+    }
+    return s_h[tid] * RSQRT128;
+}
+
+void main() {
+    const uint wg = gl_WorkGroupID.x;
+    const uint tk = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationID.x;
+
+    if (pc.mode == 0u) {
+        const uint k = wg >> 4u;
+        const uint blk = wg & 15u;
+        const uint idx = blk * 128u + tid;
+        const uint ek = tk * 8u + k;
+        const uint eid = U32(pc.eid_ptr).v[ek];
+        const uint64_t slot = (pc.slot_bytes != 0u) ? (pc.pack_base + uint64_t(eid) * uint64_t(pc.slot_bytes)) : U64(pc.pack_base).v[ek];
+        const float x = F32(pc.a_ptr).v[tk * 2048u + idx];
+        const float xg = x * float(H16(slot + Q4_OFF_G_SUH).v[idx]);
+        const float xu = x * float(H16(slot + Q4_OFF_U_SUH).v[idx]);
+        F32(pc.b_ptr).v[ek * 2048u + idx] = wht128(tid, xg);
+        F32(pc.c_ptr).v[ek * 2048u + idx] = wht128(tid, xu);
+        return;
+    }
+
+    if (pc.mode == 1u) {
+        const uint k = wg >> 2u;
+        const uint blk = wg & 3u;
+        const uint idx = blk * 128u + tid;
+        const uint ek = tk * 8u + k;
+        const uint eid = U32(pc.eid_ptr).v[ek];
+        const uint64_t slot = (pc.slot_bytes != 0u) ? (pc.pack_base + uint64_t(eid) * uint64_t(pc.slot_bytes)) : U64(pc.pack_base).v[ek];
+        const float g = wht128(tid, F32(pc.a_ptr).v[ek * 512u + idx]) * float(H16(slot + Q4_OFF_G_SVH).v[idx]);
+        const float u = wht128(tid, F32(pc.b_ptr).v[ek * 512u + idx]) * float(H16(slot + Q4_OFF_U_SVH).v[idx]);
+        const float act = (g / (1.0 + exp(-g))) * u;
+        const float xd = act * float(H16(slot + Q4_OFF_D_SUH).v[idx]);
+        F32(pc.c_ptr).v[ek * 512u + idx] = wht128(tid, xd);
+        return;
+    }
+
+    if (pc.mode == 2u) {
+        const uint blk = wg;
+        const uint idx = blk * 128u + tid;
+        F32 wts = F32(pc.wt_ptr);
+        float acc = wts.v[tk * 9u + 8u] * F32(pc.b_ptr).v[tk * 2048u + idx];
+        for (uint k = 0u; k < 8u; ++k) {
+            const uint ek = tk * 8u + k;
+            const uint eid = U32(pc.eid_ptr).v[ek];
+            const uint64_t slot = (pc.slot_bytes != 0u) ? (pc.pack_base + uint64_t(eid) * uint64_t(pc.slot_bytes)) : U64(pc.pack_base).v[ek];
+            const float d = wht128(tid, F32(pc.a_ptr).v[ek * 2048u + idx]) * float(H16(slot + Q4_OFF_D_SVH).v[idx]);
+            acc += wts.v[tk * 9u + k] * d;
+        }
+        F32(pc.c_ptr).v[tk * 2048u + idx] = acc;
+        return;
+    }
+
+    if (pc.mode == 3u) {
+        const uint idx = wg * 128u + tid;
+        const float g = F32(pc.a_ptr).v[tk * 512u + idx];
+        const float u = F32(pc.b_ptr).v[tk * 512u + idx];
+        F32(pc.c_ptr).v[tk * 512u + idx] = (g / (1.0 + exp(-g))) * u;
+    }
+}

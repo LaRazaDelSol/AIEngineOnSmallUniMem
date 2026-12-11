@@ -1,0 +1,262 @@
+#version 450
+// qwen4_vit.comp -- Qwen4-35B-A3B 27-layer ViT kernels (H=1152, 16 heads, head_dim=72, I=4304->4352, merger=4608->2048).
+// Mode 0: patch_embed ([N, 1536] f32 x W[1152, 1536] f16 + bias[1152] f16 + pos_embed[N, 1152] f32 -> out[N, 1152] f32)
+//         Grid: ((1152+255)/256=5, N, 1), local_size_x = 256.
+// Mode 1: LayerNorm(D=1152, eps=1e-6) with f16 weight/bias: x[N, 1152] -> out[N, 1152]
+//         Grid: (N, 1, 1), local_size_x = 256.
+// Mode 2: add Q/K biases (f16 [1152]) and apply 2D axial RoPE (head_dim=72, 16 heads) to Q and K in-place.
+//         Grid: (16, N, 1), local_size_x = 256 (active tid < 72).
+// Mode 3: Non-causal full attention per temporal frame (L_frame = H*W, 16 heads, head_dim=72, scale=1/sqrt(72)).
+//         Grid: (16, N, 1), local_size_x = 256 (4 waves of 64 split K/V across L_frame).
+// Mode 4: residual_bias_add: h[N, D] += y[N, D] + bias[D] (f16). Grid: ((D+255)/256, N, 1), local_size_x = 256.
+// Mode 5: bias_gelu_tanh (with zero-pad beyond dim_valid=4304): y[N, D] = (d < dim_valid) ? gelu_tanh(y + bias) : 0.
+//         Grid: ((D+255)/256, N, 1), local_size_x = 256.
+// Mode 6: bias_gelu_exact (merger fc1, D=4608): y[N, D] = gelu_exact(y + bias). Grid: ((D+255)/256, N, 1), local_size_x = 256.
+// Mode 7: bias_add (V bias / merger fc2): y[N, D] += bias[D] (f16). Grid: ((D+255)/256, N, 1), local_size_x = 256.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer H16 { float16_t v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t a_ptr;      // primary input/in-out (x / Q / h / y)
+    uint64_t b_ptr;      // secondary input (W / K / y / norm_w)
+    uint64_t c_ptr;      // tertiary (V / norm_b / bias / pos_embed)
+    uint64_t d_ptr;      // output / q_bias
+    uint64_t e_ptr;      // k_bias
+    uint64_t f_ptr;      // cos_sin / patch_bias
+    uint n_tok;          // total tokens N
+    uint dim;            // feature dim D (1152 / 4352 / 4608 / 2048)
+    uint aux0;           // L_frame (mode 3) or dim_valid (mode 5)
+    uint mode;
+} pc;
+
+shared float s_red[8];
+shared float s_red2[8];
+shared float s_q[72];
+shared float s_k[72];
+
+float gelu_tanh(float x) {
+    // PyTorch approximate='tanh': 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
+    float t = 0.7978845608 * (x + 0.044715 * x * x * x);
+    return 0.5 * x * (1.0 + tanh(t));
+}
+
+float erf_approx(float x) {
+    // Abramowitz & Stegun 7.1.26 (max error < 1.5e-7)
+    float s = sign(x);
+    float a = abs(x);
+    float t = 1.0 / (1.0 + 0.3275911 * a);
+    float y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * exp(-a * a);
+    return s * y;
+}
+
+float gelu_exact(float x) {
+    return 0.5 * x * (1.0 + erf_approx(x * 0.7071067811865475));
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+
+    if (pc.mode == 0u) {
+        // patch_embed: Grid ((1152+255)/256=5, N, 1), local_size_x = 256
+        const uint d = gl_WorkGroupID.x * 256u + tid;
+        const uint p = gl_WorkGroupID.y;
+        if (d >= 1152u || p >= pc.n_tok) return;
+        uint64_t xp = pc.a_ptr + uint64_t(p) * 1536ul * 4ul;
+        uint64_t wp = pc.b_ptr + uint64_t(d) * 1536ul * 2ul;
+        float acc = float(H16(pc.f_ptr).v[d]);
+        F32 X = F32(xp);
+        H16 W = H16(wp);
+        for (uint k = 0u; k < 1536u; k += 4u) {
+            acc += X.v[k]      * float(W.v[k])
+                 + X.v[k + 1u] * float(W.v[k + 1u])
+                 + X.v[k + 2u] * float(W.v[k + 2u])
+                 + X.v[k + 3u] * float(W.v[k + 3u]);
+        }
+        acc += F32(pc.c_ptr).v[p * 1152u + d];
+        F32(pc.d_ptr).v[p * 1152u + d] = acc;
+        return;
+    }
+
+    if (pc.mode == 1u) {
+        // LayerNorm(D=1152, eps=1e-6): Grid (N, 1, 1), local_size_x = 256
+        const uint p = gl_WorkGroupID.x;
+        const uint base = p * 1152u;
+        float sum = 0.0, sum2 = 0.0;
+        for (uint i = tid; i < 1152u; i += 256u) {
+            float v = F32(pc.a_ptr).v[base + i];
+            sum += v;
+            sum2 += v * v;
+        }
+        sum = subgroupAdd(sum);
+        sum2 = subgroupAdd(sum2);
+        if (gl_SubgroupInvocationID == 0u) {
+            s_red[gl_SubgroupID] = sum;
+            s_red2[gl_SubgroupID] = sum2;
+        }
+        barrier();
+        if (tid == 0u) {
+            float ts = 0.0, ts2 = 0.0;
+            for (uint s = 0u; s < gl_NumSubgroups; ++s) { ts += s_red[s]; ts2 += s_red2[s]; }
+            float mean = ts / 1152.0;
+            float var = max(ts2 / 1152.0 - mean * mean, 0.0);
+            s_red[0] = mean;
+            s_red2[0] = inversesqrt(var + 1e-6);
+        }
+        barrier();
+        float mean = s_red[0];
+        float inv = s_red2[0];
+        for (uint i = tid; i < 1152u; i += 256u) {
+            float v = (F32(pc.a_ptr).v[base + i] - mean) * inv;
+            F32(pc.d_ptr).v[base + i] = v * float(H16(pc.b_ptr).v[i]) + float(H16(pc.c_ptr).v[i]);
+        }
+        return;
+    }
+
+    if (pc.mode == 2u) {
+        // Add Q/K biases + 2D axial RoPE on Q and K in-place: Grid (16, N, 1), local_size_x = 256 (active tid < 72)
+        // a_ptr=Q[N,1152], b_ptr=K[N,1152], d_ptr=q_bias[1152] f16, e_ptr=k_bias[1152] f16, f_ptr=cos_sin[N, 72] f32
+        const uint h = gl_WorkGroupID.x;
+        const uint p = gl_WorkGroupID.y;
+        const uint d = h * 72u + tid;
+        const uint idx = p * 1152u + d;
+        float qv = 0.0, kv = 0.0;
+        if (tid < 72u) {
+            qv = F32(pc.a_ptr).v[idx] + float(H16(pc.d_ptr).v[d]);
+            kv = F32(pc.b_ptr).v[idx] + float(H16(pc.e_ptr).v[d]);
+            s_q[tid] = qv;
+            s_k[tid] = kv;
+        }
+        barrier();
+        if (tid < 72u) {
+            uint pair = (tid < 36u) ? tid : (tid - 36u);
+            float cs = F32(pc.f_ptr).v[p * 72u + pair];
+            float sn = F32(pc.f_ptr).v[p * 72u + 36u + pair];
+            float q_rh = (tid < 36u) ? -s_q[tid + 36u] : s_q[tid - 36u];
+            float k_rh = (tid < 36u) ? -s_k[tid + 36u] : s_k[tid - 36u];
+            F32(pc.a_ptr).v[idx] = qv * cs + q_rh * sn;
+            F32(pc.b_ptr).v[idx] = kv * cs + k_rh * sn;
+        }
+        return;
+    }
+
+    if (pc.mode == 3u) {
+        // Non-causal full attention per frame: Grid (16, N, 1), local_size_x = 256
+        // 4 waves of 64 split K/V across L_frame, then combine across waves.
+        // a_ptr=Q[N,1152], b_ptr=K[N,1152], c_ptr=V[N,1152], d_ptr=out[N,1152], aux0=L_frame
+        const uint h = gl_WorkGroupID.x;
+        const uint p = gl_WorkGroupID.y;
+        const uint L = pc.aux0;
+        const uint f_start = (p / L) * L;
+        const uint f_end = min(f_start + L, pc.n_tok);
+        const uint wave = gl_SubgroupID;
+        const uint lane = gl_SubgroupInvocationID;
+        const uint n_waves = gl_NumSubgroups;
+        const uint h_off = h * 72u;
+        const float scale = 0.11785113019775793; // 1 / sqrt(72)
+
+        float q0 = F32(pc.a_ptr).v[p * 1152u + h_off + lane];
+        float q1 = (lane < 8u) ? F32(pc.a_ptr).v[p * 1152u + h_off + 64u + lane] : 0.0;
+
+        float m = -1e30;
+        float l = 0.0;
+        float o0 = 0.0, o1 = 0.0;
+        for (uint kp = f_start + wave; kp < f_end; kp += n_waves) {
+            uint base = kp * 1152u + h_off;
+            float k0 = F32(pc.b_ptr).v[base + lane];
+            float k1 = (lane < 8u) ? F32(pc.b_ptr).v[base + 64u + lane] : 0.0;
+            float dotp = subgroupAdd(q0 * k0 + q1 * k1) * scale;
+            float mn = max(m, dotp);
+            float a = exp(m - mn);
+            float pw = exp(dotp - mn);
+            float v0 = F32(pc.c_ptr).v[base + lane];
+            float v1 = (lane < 8u) ? F32(pc.c_ptr).v[base + 64u + lane] : 0.0;
+            o0 = o0 * a + pw * v0;
+            o1 = o1 * a + pw * v1;
+            l = l * a + pw;
+            m = mn;
+        }
+
+        if (lane == 0u) {
+            s_red[wave] = m;
+            s_red2[wave] = l;
+        }
+        barrier();
+        float m_max = -1e30;
+        for (uint w = 0u; w < n_waves; ++w) {
+            if (s_red2[w] > 0.0) m_max = max(m_max, s_red[w]);
+        }
+        float w_scale = (l > 0.0) ? exp(m - m_max) : 0.0;
+        o0 *= w_scale;
+        o1 *= w_scale;
+        float l_tot = 0.0;
+        for (uint w = 0u; w < n_waves; ++w) {
+            if (s_red2[w] > 0.0) l_tot += s_red2[w] * exp(s_red[w] - m_max);
+        }
+        if (tid < 72u) s_q[tid] = 0.0;
+        barrier();
+        for (uint w = 0u; w < n_waves; ++w) {
+            if (wave == w) {
+                s_q[lane] += o0;
+                if (lane < 8u) s_q[64u + lane] += o1;
+            }
+            barrier();
+        }
+        if (tid < 72u) {
+            F32(pc.d_ptr).v[p * 1152u + h_off + tid] = s_q[tid] / max(l_tot, 1e-12);
+        }
+        return;
+    }
+
+    if (pc.mode == 4u) {
+        // residual_bias_add: a[p, d] += b[p, d] + c[d] (f16)
+        const uint d = gl_WorkGroupID.x * 256u + tid;
+        const uint p = gl_WorkGroupID.y;
+        if (d >= pc.dim || p >= pc.n_tok) return;
+        const uint idx = p * pc.dim + d;
+        F32(pc.a_ptr).v[idx] += F32(pc.b_ptr).v[idx] + float(H16(pc.c_ptr).v[d]);
+        return;
+    }
+
+    if (pc.mode == 5u) {
+        // bias_gelu_tanh with zero-pad beyond aux0 (4304): a[p, d] = (d < aux0) ? gelu_tanh(a + b[d]) : 0
+        const uint d = gl_WorkGroupID.x * 256u + tid;
+        const uint p = gl_WorkGroupID.y;
+        if (d >= pc.dim || p >= pc.n_tok) return;
+        const uint idx = p * pc.dim + d;
+        if (d >= pc.aux0) {
+            F32(pc.a_ptr).v[idx] = 0.0;
+        } else {
+            float x = F32(pc.a_ptr).v[idx] + float(H16(pc.b_ptr).v[d]);
+            F32(pc.a_ptr).v[idx] = gelu_tanh(x);
+        }
+        return;
+    }
+
+    if (pc.mode == 6u) {
+        // bias_gelu_exact (merger fc1): a[p, d] = gelu_exact(a + b[d])
+        const uint d = gl_WorkGroupID.x * 256u + tid;
+        const uint p = gl_WorkGroupID.y;
+        if (d >= pc.dim || p >= pc.n_tok) return;
+        const uint idx = p * pc.dim + d;
+        float x = F32(pc.a_ptr).v[idx] + float(H16(pc.b_ptr).v[d]);
+        F32(pc.a_ptr).v[idx] = gelu_exact(x);
+        return;
+    }
+
+    if (pc.mode == 7u) {
+        // bias_add: a[p, d] += b[d] (f16)
+        const uint d = gl_WorkGroupID.x * 256u + tid;
+        const uint p = gl_WorkGroupID.y;
+        if (d >= pc.dim || p >= pc.n_tok) return;
+        const uint idx = p * pc.dim + d;
+        F32(pc.a_ptr).v[idx] += float(H16(pc.b_ptr).v[d]);
+        return;
+    }
+}

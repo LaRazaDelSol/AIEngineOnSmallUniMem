@@ -1,0 +1,22 @@
+[package]
+name = "qwen4_dash_rs"
+version = "0.1.0"
+edition = "2021"
+description = "Qwen4-35B-A3B PS5 dashboard (Strata monitor + chat + stats proxy + sandboxed artifacts)"
+license = "MIT"
+build = "build.rs"
+
+# Runtime: std + serde_json only (HTTP server and upstream client are hand-rolled on std::net; Linux/glibc only).
+[dependencies]
+serde_json = "1"
+
+# Build only: gzip the page once at compile time (nothing of flate2 ends up in the binary).
+[build-dependencies]
+flate2 = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

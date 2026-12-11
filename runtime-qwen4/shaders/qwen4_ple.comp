@@ -1,0 +1,171 @@
+#version 450
+// qwen4_ple.comp -- Qwen4-35B-A3B Layer 1 PLE (modeling_qwen4_moe.py L912-990).
+// Input: ngram_emb[2048] (f32, decoded on CPU from NVMe 2 KiB pread) + hyper[8192] (f32).
+// Mode 0 (40 wg x 256 threads): wg 0..31 -> key[8192] = key_proj @ e; wg 32..39 -> val[2048] = value_proj @ e.
+// Mode 1 (4 wg x 256 threads, 1 per stream): grouped RMSNorm(1+w) on key & hyper -> g -> gv[8192] & gvn[8192].
+// Mode 2 (32 wg x 256 threads = 8192 ch): dilated causal conv1d (k=4, d=3, state[9,8192]) + silu + residual add to hyper.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer H16 { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer H16V4 { f16vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16 { uint16_t v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t a_ptr;   // mode 0: ngram_emb[2048] f32; mode 1: key[8192] f32;    mode 2: hyper[8192] f32 (in/out)
+    uint64_t b_ptr;   // mode 0: key_proj[8192,2048] f16; mode 1: hyper[8192] f32; mode 2: gv[8192] f32
+    uint64_t c_ptr;   // mode 0: val_proj[2048,2048] f16; mode 1: val[2048] f32;   mode 2: gvn[8192] f32
+    uint64_t d_ptr;   // mode 0: key_out[8192] f32;   mode 1: norm_key[8192] bf16; mode 2: conv_w[8192,4] f16
+    uint64_t e_ptr;   // mode 0: val_out[2048] f32;   mode 1: norm_q[8192] bf16;   mode 2: conv_state[9,8192] f32
+    uint64_t f_ptr;   // mode 1: norm_conv[8192] bf16
+    uint64_t g_ptr;   // mode 1: gv_out[8192] f32
+    uint64_t h_ptr;   // mode 1: gvn_out[8192] f32
+    uint mode;
+    uint nb;
+} pc;
+
+shared float s_e[2048];
+shared float s_red[8];
+
+float bf16(uint16_t u) { return uintBitsToFloat(uint(u) << 16u); }
+float silu(float x) { return x / (1.0 + exp(-x)); }
+float sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }
+
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+
+    if (pc.mode == 0u) {
+        // 2560 wg x ceil(nb/8) x 256 threads (4 subgroups of 64). 10240 rows: 0..8191 = key_proj, 8192..10239 = val_proj.
+        const uint nb = max(pc.nb, 1u);
+        const uint b0 = gl_WorkGroupID.y * 8u;
+        const uint bn = (b0 < nb) ? min(8u, nb - b0) : 0u;
+        uint row = wg * 4u + gl_SubgroupID;
+        uint lane = gl_SubgroupInvocationID;
+        bool is_val = (row >= 8192u);
+        uint r = is_val ? (row - 8192u) : row;
+        H16V4 Wrow = H16V4((is_val ? pc.c_ptr : pc.b_ptr) + uint64_t(r) * 4096ul);
+        V4 ev = V4(pc.a_ptr);
+        float acc[8];
+        for (uint b = 0u; b < bn; ++b) acc[b] = 0.0;
+        for (uint i = lane; i < 512u; i += 64u) {
+            vec4 w = vec4(Wrow.v[i]);
+            for (uint b = 0u; b < bn; ++b) {
+                acc[b] += dot(w, ev.v[(b0 + b) * 512u + i]);
+            }
+        }
+        for (uint b = 0u; b < bn; ++b) {
+            float tot = subgroupAdd(acc[b]);
+            if (lane == 0u) {
+                uint gb = b0 + b;
+                if (is_val) F32(pc.e_ptr).v[gb * 2048u + r] = tot;
+                else        F32(pc.d_ptr).v[gb * 8192u + r] = tot;
+            }
+        }
+        return;
+    }
+
+    if (pc.mode == 1u) {
+        // Stream s = wg (0..3), token tk = gl_WorkGroupID.y, 2048 elements = 8 per thread
+        const uint tk = gl_WorkGroupID.y;
+        uint base = wg * 2048u;
+        uint tbase = tk * 8192u + base;
+        uint vbase = tk * 2048u;
+        F32 keyb = F32(pc.a_ptr);
+        F32 hypb = F32(pc.b_ptr);
+        F32 valb = F32(pc.c_ptr);
+        U16 nk = U16(pc.d_ptr);
+        U16 nq = U16(pc.e_ptr);
+        U16 nc = U16(pc.f_ptr);
+
+        float kss = 0.0, qss = 0.0;
+        for (uint i = tid; i < 2048u; i += 256u) {
+            float kv = keyb.v[tbase + i];
+            float qv = hypb.v[tbase + i];
+            kss += kv * kv; qss += qv * qv;
+        }
+        float ks = subgroupAdd(kss);
+        if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = ks;
+        barrier();
+        float ktot = subgroupAdd((tid < gl_NumSubgroups) ? s_red[tid] : 0.0);
+        if (tid == 0u) s_red[0] = inversesqrt(ktot / 2048.0 + 1e-6);
+        barrier();
+        float rk = s_red[0];
+
+        float qs = subgroupAdd(qss);
+        if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = qs;
+        barrier();
+        float qtot = subgroupAdd((tid < gl_NumSubgroups) ? s_red[tid] : 0.0);
+        if (tid == 0u) s_red[0] = inversesqrt(qtot / 2048.0 + 1e-6);
+        barrier();
+        float rq = s_red[0];
+
+        float dot_kq = 0.0;
+        for (uint i = tid; i < 2048u; i += 256u) {
+            float kn = keyb.v[tbase + i] * rk * (1.0 + bf16(nk.v[base + i]));
+            float qn = hypb.v[tbase + i] * rq * (1.0 + bf16(nq.v[base + i]));
+            dot_kq += kn * qn;
+        }
+        float ds = subgroupAdd(dot_kq);
+        if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = ds;
+        barrier();
+        float dtot = subgroupAdd((tid < gl_NumSubgroups) ? s_red[tid] : 0.0);
+        if (tid == 0u) {
+            float g = dtot * 0.02209708691207961;  // 1 / sqrt(2048)
+            float gs = sqrt(max(abs(g), 1e-6)) * ((g < 0.0) ? -1.0 : 1.0);
+            s_red[0] = sigmoid(gs);
+        }
+        barrier();
+        float gate = s_red[0];
+
+        float gss = 0.0;
+        for (uint i = tid; i < 2048u; i += 256u) {
+            float gv = gate * valb.v[vbase + i];
+            F32(pc.g_ptr).v[tbase + i] = gv;
+            gss += gv * gv;
+        }
+        float gs2 = subgroupAdd(gss);
+        if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = gs2;
+        barrier();
+        float gtot = subgroupAdd((tid < gl_NumSubgroups) ? s_red[tid] : 0.0);
+        if (tid == 0u) s_red[0] = inversesqrt(gtot / 2048.0 + 1e-6);
+        barrier();
+        float rg = s_red[0];
+
+        for (uint i = tid; i < 2048u; i += 256u) {
+            float gv = F32(pc.g_ptr).v[tbase + i];
+            F32(pc.h_ptr).v[tbase + i] = gv * rg * (1.0 + bf16(nc.v[base + i]));
+        }
+        return;
+    }
+
+    if (pc.mode == 2u) {
+        uint ch = wg * 256u + tid;
+        const uint nb = max(pc.nb, 1u);
+        F32 sti = F32(pc.e_ptr);  // [9, 8192], newest at slot 8
+        F32 sto = F32(pc.f_ptr != 0ul ? pc.f_ptr : pc.e_ptr);
+        H16 cw = H16(pc.d_ptr);
+        float w0 = float(cw.v[ch * 4u + 0u]);
+        float w1 = float(cw.v[ch * 4u + 1u]);
+        float w2 = float(cw.v[ch * 4u + 2u]);
+        float w3 = float(cw.v[ch * 4u + 3u]);
+        float st[9];
+        for (uint s = 0u; s < 9u; ++s) st[s] = sti.v[s * 8192u + ch];
+        for (uint b = 0u; b < nb; ++b) {
+            uint off = b * 8192u + ch;
+            float x_cur = F32(pc.c_ptr).v[off];
+            float acc = st[0] * w0 + st[3] * w1 + st[6] * w2 + x_cur * w3;
+            F32(pc.a_ptr).v[off] += F32(pc.b_ptr).v[off] + silu(acc);
+            for (uint s = 0u; s < 8u; ++s) st[s] = st[s + 1u];
+            st[8] = x_cur;
+        }
+        for (uint s = 0u; s < 9u; ++s) sto.v[s * 8192u + ch] = st[s];
+    }
+}

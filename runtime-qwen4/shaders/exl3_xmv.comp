@@ -1,0 +1,300 @@
+#version 460
+// S15b EXL3 expert matvec in the transformed domain: out[e][m][n] = sum_k xt[e][m][k] * W_inner[k][n] for the experts
+// bound in `slots` (0 = skip). gate/up: kt=160, nt=40, 2 mats; down: kt=40, nt=160, 1 mat. One wave32 per two 16-col
+// output tiles; lane t decodes positions 8t..8t+7 of every k-tile (exllamav3 dq8 windows, tensor-core permutation:
+// rows r0,r0+1,r0+8,r0+9 x cols c0,c0+8 with r0 = (t%4)*2, c0 = t/4). Codebook affine folded out of the loop:
+//   sum_k v*x = K_INV * sum_k (1024+s)*x + K_BIAS * sum_k x
+// Microbenchmarked as exl3_mv2 v4 (S15b R47-M): 117 us per layer gate_up at K=3, byte-exact vs exllamav3 dq().
+#include "exl3_common.glsl"
+// S17: default = software pipeline distance 2 (K=3 158.2 -> 134.0 us/layer MoE, K=2.5 172.9 -> 156.1; bit-exact).
+// -DNOPIPE = the S15b loop, -DPIPE1 = distance 1.
+#if !defined(NOPIPE) && !defined(PIPE1) && !defined(PIPE2)
+#define PIPE2 1
+#endif
+layout(local_size_x = 32) in;
+layout(push_constant) uniform PC {
+    uint64_t slots; uint64_t xin; uint64_t out_addr;
+    uint kt; uint nt; uint tr_off0; uint tr_off1;
+    uint xs_e; uint xs_m; uint os_e; uint os_m;
+} pc;
+
+#ifdef EXP_NOX   // window 17 DIAGNOSTIC ONLY: activation loads replaced by address-derived registers (wrong output)
+struct V2NOXR { vec2 v[1]; };
+V2NOXR V2NOX(uint64_t p) { V2NOXR r; r.v[0] = vec2(uintBitsToFloat(0x3c000000u | (uint(p) & 0xFFFFu))); return r; }
+#endif
+void main() {
+#ifdef KSPLIT
+    // S36 dense K-split: z = K slice of pc.kt tiles (one tensor in slots[0]); partial outputs at z * os_e,
+    // x advanced by z * xs_e floats (host passes xs_e = 16 * kt per slice). Reduced in order by ds_lin_out.
+    const uint t = gl_SubgroupInvocationID, m = gl_WorkGroupID.y, e = 0u, ks = gl_WorkGroupID.z;
+#else
+    const uint t = gl_SubgroupInvocationID, m = gl_WorkGroupID.y, e = gl_WorkGroupID.z, ks = 0u;
+#endif
+    const uint64_t sa = U64(pc.slots).v[e];
+    if (sa == 0ul) return;
+    const uint r0 = (t & 3u) * 2u;
+    const Geom g = tile_geom(t);
+#ifdef NT4
+    const uint nt0 = gl_WorkGroupID.x * 4u;
+#elif defined(NT1)
+    const uint nt0 = gl_WorkGroupID.x;
+#else
+    const uint nt0 = gl_WorkGroupID.x * 2u;
+#endif
+    uint64_t tile = sa + uint64_t(m == 0u ? pc.tr_off0 : pc.tr_off1) + uint64_t(nt0) * TW * 4u;
+    const uint64_t tstride = uint64_t(pc.nt) * TW * 4u;
+    tile += uint64_t(ks) * pc.kt * tstride;
+    uint64_t px = pc.xin + uint64_t((e + ks) * pc.xs_e + m * pc.xs_m + r0) * 4ul;
+    float a00 = 0.0, a01 = 0.0, a10 = 0.0, a11 = 0.0, sx = 0.0;
+#ifdef NT4
+    float a20 = 0.0, a21 = 0.0, a30 = 0.0, a31 = 0.0;
+#endif
+#ifdef NOPIPE
+    for (uint k = 0u; k < pc.kt; ++k) {
+        const vec2 xa = V2(px).v[0], xb = V2(px).v[4];   // rows r0, r0+1 | r0+8, r0+9 of this k-tile
+        sx += (xa.x + xa.y) + (xb.x + xb.y);
+        float d[8];
+        tile_dec(tile, g, d);
+        a00 += d[0] * xa.x + d[1] * xa.y + d[2] * xb.x + d[3] * xb.y;
+        a01 += d[4] * xa.x + d[5] * xa.y + d[6] * xb.x + d[7] * xb.y;
+        tile_dec(tile + TW * 4u, g, d);
+        a10 += d[0] * xa.x + d[1] * xa.y + d[2] * xb.x + d[3] * xb.y;
+        a11 += d[4] * xa.x + d[5] * xa.y + d[6] * xb.x + d[7] * xb.y;
+        tile += tstride;
+        px += 64ul;
+    }
+#elif defined(NT4)
+    // S36 T2: 4 n-tiles per wave (half the waves -> half the x re-reads); per output the PIPE2 order of FMAs
+    const GeomS q = tile_geom_s(t);
+    const uint xo = r0 * 4u;
+    uint64_t xb = pc.xin + uint64_t(((e + ks) * pc.xs_e + m * pc.xs_m) * 4u);
+    for (uint k = 0u; k < pc.kt; k += 2u) {
+        const uint64_t tA = tile + tstride * k, tB = tA + tstride;
+        const TWords A0 = tile_load_s(tA, q), A1 = tile_load_s(tA + TW * 4u, q), A2 = tile_load_s(tA + 2u * TW * 4u, q), A3 = tile_load_s(tA + 3u * TW * 4u, q);
+        const TWords B0 = tile_load_s(tB, q), B1 = tile_load_s(tB + TW * 4u, q), B2 = tile_load_s(tB + 2u * TW * 4u, q), B3 = tile_load_s(tB + 3u * TW * 4u, q);
+        const uint64_t xk = xb + 64ul * k;
+        const vec2 xa0 = V2(xk + uint64_t(xo)).v[0], xb0 = V2(xk + uint64_t(xo + 32u)).v[0];
+        const vec2 xa1 = V2(xk + uint64_t(xo + 64u)).v[0], xb1 = V2(xk + uint64_t(xo + 96u)).v[0];
+        float d[8];
+        sx += (xa0.x + xa0.y) + (xb0.x + xb0.y);
+        tile_dec_s(A0, q, d); a00 += d[0] * xa0.x + d[1] * xa0.y + d[2] * xb0.x + d[3] * xb0.y; a01 += d[4] * xa0.x + d[5] * xa0.y + d[6] * xb0.x + d[7] * xb0.y;
+        tile_dec_s(A1, q, d); a10 += d[0] * xa0.x + d[1] * xa0.y + d[2] * xb0.x + d[3] * xb0.y; a11 += d[4] * xa0.x + d[5] * xa0.y + d[6] * xb0.x + d[7] * xb0.y;
+        tile_dec_s(A2, q, d); a20 += d[0] * xa0.x + d[1] * xa0.y + d[2] * xb0.x + d[3] * xb0.y; a21 += d[4] * xa0.x + d[5] * xa0.y + d[6] * xb0.x + d[7] * xb0.y;
+        tile_dec_s(A3, q, d); a30 += d[0] * xa0.x + d[1] * xa0.y + d[2] * xb0.x + d[3] * xb0.y; a31 += d[4] * xa0.x + d[5] * xa0.y + d[6] * xb0.x + d[7] * xb0.y;
+        sx += (xa1.x + xa1.y) + (xb1.x + xb1.y);
+        tile_dec_s(B0, q, d); a00 += d[0] * xa1.x + d[1] * xa1.y + d[2] * xb1.x + d[3] * xb1.y; a01 += d[4] * xa1.x + d[5] * xa1.y + d[6] * xb1.x + d[7] * xb1.y;
+        tile_dec_s(B1, q, d); a10 += d[0] * xa1.x + d[1] * xa1.y + d[2] * xb1.x + d[3] * xb1.y; a11 += d[4] * xa1.x + d[5] * xa1.y + d[6] * xb1.x + d[7] * xb1.y;
+        tile_dec_s(B2, q, d); a20 += d[0] * xa1.x + d[1] * xa1.y + d[2] * xb1.x + d[3] * xb1.y; a21 += d[4] * xa1.x + d[5] * xa1.y + d[6] * xb1.x + d[7] * xb1.y;
+        tile_dec_s(B3, q, d); a30 += d[0] * xa1.x + d[1] * xa1.y + d[2] * xb1.x + d[3] * xb1.y; a31 += d[4] * xa1.x + d[5] * xa1.y + d[6] * xb1.x + d[7] * xb1.y;
+    }
+#elif defined(NT1)
+    // window 16: ONE 16-col n-tile per wave (twice the waves of PIPE2; NT4 = half the waves measured slower). Per output the
+    // PIPE2 order of every FMA (k-tile k then k + 1, same sx sequence): bit-identical.
+    const GeomS q = tile_geom_s(t);
+    const uint xo = r0 * 4u;
+    uint64_t xb = pc.xin + uint64_t(((e + ks) * pc.xs_e + m * pc.xs_m) * 4u);
+    TWords A0 = tile_load_s(tile, q);
+    TWords B0 = tile_load_s(tile + tstride, q);
+    vec2 xa0 = V2(xb + uint64_t(xo)).v[0], xb0 = V2(xb + uint64_t(xo + 32u)).v[0];
+    vec2 xa1 = V2(xb + uint64_t(xo + 64u)).v[0], xb1 = V2(xb + uint64_t(xo + 96u)).v[0];
+    for (uint k = 0u; k < pc.kt; k += 2u) {
+        const uint kn = k + 2u < pc.kt ? 2u : 0u;
+        const uint64_t tn = tile + tstride * kn, xn = xb + 64ul * kn;
+        const TWords C0 = tile_load_s(tn, q);
+        const TWords D0 = tile_load_s(tn + tstride, q);
+        const vec2 na0 = V2(xn + uint64_t(xo)).v[0], nb0 = V2(xn + uint64_t(xo + 32u)).v[0];
+        const vec2 na1 = V2(xn + uint64_t(xo + 64u)).v[0], nb1 = V2(xn + uint64_t(xo + 96u)).v[0];
+        float d[8];
+        sx += (xa0.x + xa0.y) + (xb0.x + xb0.y);
+        tile_dec_s(A0, q, d);
+        a00 += d[0] * xa0.x + d[1] * xa0.y + d[2] * xb0.x + d[3] * xb0.y;
+        a01 += d[4] * xa0.x + d[5] * xa0.y + d[6] * xb0.x + d[7] * xb0.y;
+        sx += (xa1.x + xa1.y) + (xb1.x + xb1.y);
+        tile_dec_s(B0, q, d);
+        a00 += d[0] * xa1.x + d[1] * xa1.y + d[2] * xb1.x + d[3] * xb1.y;
+        a01 += d[4] * xa1.x + d[5] * xa1.y + d[6] * xb1.x + d[7] * xb1.y;
+        A0 = C0; B0 = D0;
+        xa0 = na0; xb0 = nb0; xa1 = na1; xb1 = nb1;
+        tile = tn; xb = xn;
+    }
+#elif defined(PIPE2) && !defined(XLEGACY)
+#if defined(PK2RL)
+#define SXA(u, v)   // zero-mean codebook: no Sum x at all
+#elif !defined(EXL3_SX_LOOP) && !defined(EXP_NOX)
+// 2026-11-18: Sum x for the affine fold moved out of the main loop (4 v_add_f32 per k-tile per lane = 16 of 376 VALU per
+// pass) into one strided pass over the x slice after it: kt * 16 / 32 floats per lane, 8x fewer adds. Only the fp32
+// summation order of sx changes (not bit-identical to the loop form; -DEXL3_SX_LOOP restores it).
+#define SX_EPI 1
+#define SXA(u, v)
+#else
+#define SXA(u, v) sx += (u.x + u.y) + (v.x + v.y);
+#endif
+#ifdef EXP_NOX
+#define V2(p) V2NOX(p)
+#endif
+    // S19: PIPE2 with uniform-base addressing (tile and x bases in SGPRs, lane offsets fixed) + 32-bit funnels.
+    // Same words, same order of every float op as the S17 PIPE2 loop below: bit-identical.
+    const GeomS q = tile_geom_s(t);
+    const uint xo = r0 * 4u;
+    uint64_t xb = pc.xin + uint64_t(((e + ks) * pc.xs_e + m * pc.xs_m) * 4u);
+    TWords A0 = tile_load_s(tile, q), A1 = tile_load_s(tile + TW * 4u, q);
+    TWords B0 = tile_load_s(tile + tstride, q), B1 = tile_load_s(tile + tstride + TW * 4u, q);
+    vec2 xa0 = V2(xb + uint64_t(xo)).v[0], xb0 = V2(xb + uint64_t(xo + 32u)).v[0];
+    vec2 xa1 = V2(xb + uint64_t(xo + 64u)).v[0], xb1 = V2(xb + uint64_t(xo + 96u)).v[0];
+#ifndef EXL3_PIPE_COPY
+    // 2026-11-18: the distance-2 pipeline unrolled twice so the two register sets swap roles instead of being copied
+    // (the A0 = C0 ... rotation was 8 v_lshrrev_b64 copies per iteration). Same loads, same order of every float op per
+    // output (k-tiles k, k+1, k+2, k+3): bit-identical. Needs kt % 4 == 0 (GLM 256 / 128; else the copy loop below).
+#define XMV_STEP(P0, P1, Q0, Q1, ya0, yb0, ya1, yb1) \
+        SXA(ya0, yb0) \
+        tile_dec_s(P0, q, d); \
+        a00 += d[0] * ya0.x + d[1] * ya0.y + d[2] * yb0.x + d[3] * yb0.y; \
+        a01 += d[4] * ya0.x + d[5] * ya0.y + d[6] * yb0.x + d[7] * yb0.y; \
+        tile_dec_s(P1, q, d); \
+        a10 += d[0] * ya0.x + d[1] * ya0.y + d[2] * yb0.x + d[3] * yb0.y; \
+        a11 += d[4] * ya0.x + d[5] * ya0.y + d[6] * yb0.x + d[7] * yb0.y; \
+        SXA(ya1, yb1) \
+        tile_dec_s(Q0, q, d); \
+        a00 += d[0] * ya1.x + d[1] * ya1.y + d[2] * yb1.x + d[3] * yb1.y; \
+        a01 += d[4] * ya1.x + d[5] * ya1.y + d[6] * yb1.x + d[7] * yb1.y; \
+        tile_dec_s(Q1, q, d); \
+        a10 += d[0] * ya1.x + d[1] * ya1.y + d[2] * yb1.x + d[3] * yb1.y; \
+        a11 += d[4] * ya1.x + d[5] * ya1.y + d[6] * yb1.x + d[7] * yb1.y;
+    if ((pc.kt & 3u) == 0u) {
+        for (uint k = 0u; k < pc.kt; k += 4u) {
+            float d[8];
+            {   // k-tiles k+2, k+3 load while k, k+1 decode
+                const uint64_t tn = tile + tstride * 2u, xn = xb + 128ul;
+                const TWords C0 = tile_load_s(tn, q), C1 = tile_load_s(tn + TW * 4u, q);
+                const TWords D0 = tile_load_s(tn + tstride, q), D1 = tile_load_s(tn + tstride + TW * 4u, q);
+                const vec2 na0 = V2(xn + uint64_t(xo)).v[0], nb0 = V2(xn + uint64_t(xo + 32u)).v[0];
+                const vec2 na1 = V2(xn + uint64_t(xo + 64u)).v[0], nb1 = V2(xn + uint64_t(xo + 96u)).v[0];
+                XMV_STEP(A0, A1, B0, B1, xa0, xb0, xa1, xb1)
+                // k-tiles k+4, k+5 (or 0, 1 on the last pass: harmless re-read) load while k+2, k+3 decode
+                const uint kn = k + 4u < pc.kt ? 4u : 0u;
+                const uint64_t tm = tile + tstride * kn, xm = xb + 64ul * kn;
+                A0 = tile_load_s(tm, q); A1 = tile_load_s(tm + TW * 4u, q);
+                B0 = tile_load_s(tm + tstride, q); B1 = tile_load_s(tm + tstride + TW * 4u, q);
+                xa0 = V2(xm + uint64_t(xo)).v[0]; xb0 = V2(xm + uint64_t(xo + 32u)).v[0];
+                xa1 = V2(xm + uint64_t(xo + 64u)).v[0]; xb1 = V2(xm + uint64_t(xo + 96u)).v[0];
+                XMV_STEP(C0, C1, D0, D1, na0, nb0, na1, nb1)
+                tile = tm; xb = xm;
+            }
+        }
+    } else
+#endif
+    for (uint k = 0u; k < pc.kt; k += 2u) {
+        const uint kn = k + 2u < pc.kt ? 2u : 0u;
+        const uint64_t tn = tile + tstride * kn, xn = xb + 64ul * kn;
+        const TWords C0 = tile_load_s(tn, q), C1 = tile_load_s(tn + TW * 4u, q);
+        const TWords D0 = tile_load_s(tn + tstride, q), D1 = tile_load_s(tn + tstride + TW * 4u, q);
+        const vec2 na0 = V2(xn + uint64_t(xo)).v[0], nb0 = V2(xn + uint64_t(xo + 32u)).v[0];
+        const vec2 na1 = V2(xn + uint64_t(xo + 64u)).v[0], nb1 = V2(xn + uint64_t(xo + 96u)).v[0];
+        float d[8];
+        SXA(xa0, xb0)
+        tile_dec_s(A0, q, d);
+        a00 += d[0] * xa0.x + d[1] * xa0.y + d[2] * xb0.x + d[3] * xb0.y;
+        a01 += d[4] * xa0.x + d[5] * xa0.y + d[6] * xb0.x + d[7] * xb0.y;
+        tile_dec_s(A1, q, d);
+        a10 += d[0] * xa0.x + d[1] * xa0.y + d[2] * xb0.x + d[3] * xb0.y;
+        a11 += d[4] * xa0.x + d[5] * xa0.y + d[6] * xb0.x + d[7] * xb0.y;
+        SXA(xa1, xb1)
+        tile_dec_s(B0, q, d);
+        a00 += d[0] * xa1.x + d[1] * xa1.y + d[2] * xb1.x + d[3] * xb1.y;
+        a01 += d[4] * xa1.x + d[5] * xa1.y + d[6] * xb1.x + d[7] * xb1.y;
+        tile_dec_s(B1, q, d);
+        a10 += d[0] * xa1.x + d[1] * xa1.y + d[2] * xb1.x + d[3] * xb1.y;
+        a11 += d[4] * xa1.x + d[5] * xa1.y + d[6] * xb1.x + d[7] * xb1.y;
+        A0 = C0; A1 = C1; B0 = D0; B1 = D1;
+        xa0 = na0; xb0 = nb0; xa1 = na1; xb1 = nb1;
+        tile = tn; xb = xn;
+    }
+#elif defined(PIPE2)
+    // S17 software pipeline, distance 2 (kt is even: 160 / 40): k-tiles k+2, k+3 load while k, k+1 decode
+    TWords A0 = tile_load(tile, g), A1 = tile_load(tile + TW * 4u, g);
+    TWords B0 = tile_load(tile + tstride, g), B1 = tile_load(tile + tstride + TW * 4u, g);
+    vec2 xa0 = V2(px).v[0], xb0 = V2(px).v[4], xa1 = V2(px + 64ul).v[0], xb1 = V2(px + 64ul).v[4];
+    for (uint k = 0u; k < pc.kt; k += 2u) {
+        const uint kn = k + 2u < pc.kt ? 2u : 0u;
+        const uint64_t tn = tile + tstride * kn, pn = px + 64ul * kn;
+        const TWords C0 = tile_load(tn, g), C1 = tile_load(tn + TW * 4u, g);
+        const TWords D0 = tile_load(tn + tstride, g), D1 = tile_load(tn + tstride + TW * 4u, g);
+        const vec2 na0 = V2(pn).v[0], nb0 = V2(pn).v[4], na1 = V2(pn + 64ul).v[0], nb1 = V2(pn + 64ul).v[4];
+        float d[8];
+        sx += (xa0.x + xa0.y) + (xb0.x + xb0.y);
+        tile_dec_w(A0, g, d);
+        a00 += d[0] * xa0.x + d[1] * xa0.y + d[2] * xb0.x + d[3] * xb0.y;
+        a01 += d[4] * xa0.x + d[5] * xa0.y + d[6] * xb0.x + d[7] * xb0.y;
+        tile_dec_w(A1, g, d);
+        a10 += d[0] * xa0.x + d[1] * xa0.y + d[2] * xb0.x + d[3] * xb0.y;
+        a11 += d[4] * xa0.x + d[5] * xa0.y + d[6] * xb0.x + d[7] * xb0.y;
+        sx += (xa1.x + xa1.y) + (xb1.x + xb1.y);
+        tile_dec_w(B0, g, d);
+        a00 += d[0] * xa1.x + d[1] * xa1.y + d[2] * xb1.x + d[3] * xb1.y;
+        a01 += d[4] * xa1.x + d[5] * xa1.y + d[6] * xb1.x + d[7] * xb1.y;
+        tile_dec_w(B1, g, d);
+        a10 += d[0] * xa1.x + d[1] * xa1.y + d[2] * xb1.x + d[3] * xb1.y;
+        a11 += d[4] * xa1.x + d[5] * xa1.y + d[6] * xb1.x + d[7] * xb1.y;
+        A0 = C0; A1 = C1; B0 = D0; B1 = D1;
+        xa0 = na0; xb0 = nb0; xa1 = na1; xb1 = nb1;
+        tile = tn; px = pn;
+    }
+#else
+    // S17 software pipeline: k-tile k+1's trellis words and x are loaded before k-tile k is decoded (same arithmetic)
+    TWords w0 = tile_load(tile, g), w1 = tile_load(tile + TW * 4u, g);
+    vec2 xa = V2(px).v[0], xb = V2(px).v[4];
+    for (uint k = 0u; k < pc.kt; ++k) {
+        const uint kn = k + 1u < pc.kt ? 1u : 0u;          // last iteration re-reads the same tile (harmless)
+        const uint64_t tn = tile + tstride * kn;
+        const TWords n0 = tile_load(tn, g), n1 = tile_load(tn + TW * 4u, g);
+        const uint64_t pn = px + 64ul * kn;
+        const vec2 na = V2(pn).v[0], nb = V2(pn).v[4];
+        sx += (xa.x + xa.y) + (xb.x + xb.y);
+        float d[8];
+        tile_dec_w(w0, g, d);
+        a00 += d[0] * xa.x + d[1] * xa.y + d[2] * xb.x + d[3] * xb.y;
+        a01 += d[4] * xa.x + d[5] * xa.y + d[6] * xb.x + d[7] * xb.y;
+        tile_dec_w(w1, g, d);
+        a10 += d[0] * xa.x + d[1] * xa.y + d[2] * xb.x + d[3] * xb.y;
+        a11 += d[4] * xa.x + d[5] * xa.y + d[6] * xb.x + d[7] * xb.y;
+        w0 = n0; w1 = n1; xa = na; xb = nb;
+        tile = tn;
+        px = pn;
+    }
+#endif
+#ifdef SX_EPI
+    {   // x slice of this (expert, matrix, K split): kt k-tiles x 16 floats, 4 per vec4
+        const uint64_t x0 = pc.xin + uint64_t(((e + ks) * pc.xs_e + m * pc.xs_m) * 4u);
+        for (uint i = t; i < pc.kt * 4u; i += 32u) { const vec4 v = V4(x0).v[i]; sx += (v.x + v.y) + (v.z + v.w); }
+    }
+    const float bias = K_BIAS * subgroupAdd(sx);
+#elif defined(PK2RL)
+    const float bias = 0.0;
+#else
+    const float bias = K_BIAS * subgroupAdd(sx) * 0.125;   // every row is loaded by 8 lanes (one per c0)
+#endif
+    a00 += subgroupShuffleXor(a00, 1u); a01 += subgroupShuffleXor(a01, 1u);
+    a10 += subgroupShuffleXor(a10, 1u); a11 += subgroupShuffleXor(a11, 1u);
+    a00 += subgroupShuffleXor(a00, 2u); a01 += subgroupShuffleXor(a01, 2u);
+    a10 += subgroupShuffleXor(a10, 2u); a11 += subgroupShuffleXor(a11, 2u);
+#ifdef NT4
+    a20 += subgroupShuffleXor(a20, 1u); a21 += subgroupShuffleXor(a21, 1u); a30 += subgroupShuffleXor(a30, 1u); a31 += subgroupShuffleXor(a31, 1u);
+    a20 += subgroupShuffleXor(a20, 2u); a21 += subgroupShuffleXor(a21, 2u); a30 += subgroupShuffleXor(a30, 2u); a31 += subgroupShuffleXor(a31, 2u);
+#endif
+    if ((t & 3u) == 0u) {
+        const uint c = t >> 2, ob = (e + ks) * pc.os_e + m * pc.os_m + nt0 * 16u + c;
+        F32 o = F32(pc.out_addr);
+        o.v[ob] = K_INV * a00 + bias;
+        o.v[ob + 8u] = K_INV * a01 + bias;
+#ifndef NT1
+        o.v[ob + 16u] = K_INV * a10 + bias;
+        o.v[ob + 24u] = K_INV * a11 + bias;
+#endif
+#ifdef NT4
+        o.v[ob + 32u] = K_INV * a20 + bias;
+        o.v[ob + 40u] = K_INV * a21 + bias;
+        o.v[ob + 48u] = K_INV * a30 + bias;
+        o.v[ob + 56u] = K_INV * a31 + bias;
+#endif
+    }
+}

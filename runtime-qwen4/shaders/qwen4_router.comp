@@ -1,0 +1,140 @@
+#version 460
+// qwen4_router.comp -- Coalesced multi-WG GPU router with NB<=4 weight-reuse + wave64 register-only top-8.
+// Mode 0 (257 wg x 64 th):       reads W_router / W_sg ONCE for all nb tokens -> logits[b,256], wt[b,8].
+// Mode 1 (1 wg x nb, 64 th):     wave64 register-only softmax + 8-step subgroupMax top-8 per token.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer H16V4 { f16vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer Ent { uint64_t slot; uint n; uint tk[4]; uint pad; };
+
+shared uint s_eid[32];
+
+layout(push_constant) uniform PC {
+    uint64_t x_ptr;       // [nb, 2048] f32
+    uint64_t w_ptr;       // [256, 2048] f16 (mlp.gate.weight)
+    uint64_t sg_ptr;      // [2048] f16 (mlp.shared_expert_gate.weight)
+    uint64_t eid_ptr;     // [nb, 8] u32 output expert IDs
+    uint64_t wt_ptr;      // [nb, 9] f32 output: [0..7] top-8 weights, [8] shared_gate
+    uint64_t slot_ptr;    // [nb, 8] u64 output: GPU addresses for exl3_xmv
+    uint64_t pack_base;   // GPU base address of this layer's 256 resident experts
+    uint64_t log_ptr;     // [nb, 256] f32 scratch logits
+    uint slot_bytes;
+    uint mode;
+    uint nb;
+} pc;
+
+void main() {
+    const uint wg = gl_WorkGroupID.x;
+    const uint tk = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint nb = max(pc.nb, 1u);
+
+    if (pc.mode == 0u) {
+        V4 xv = V4(pc.x_ptr);
+        const bool is_sg = (wg == 256u);
+        const uint64_t row_addr = is_sg ? pc.sg_ptr : (pc.w_ptr + uint64_t(wg) * 4096ul);
+        H16V4 wv = H16V4(row_addr);
+        const uint b0 = tk * 16u;
+        const uint bn = (b0 < nb) ? min(16u, nb - b0) : 0u;
+        float acc[16];
+        for (uint b = 0u; b < bn; ++b) acc[b] = 0.0;
+        [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+            const uint idx = tid + i * 64u;
+            const vec4 w = vec4(wv.v[idx]);
+            for (uint b = 0u; b < bn; ++b) {
+                acc[b] += dot(w, xv.v[(b0 + b) * 512u + idx]);
+            }
+        }
+        for (uint b = 0u; b < bn; ++b) {
+            const float tot = subgroupAdd(acc[b]);
+            if (tid == 0u) {
+                const uint gb = b0 + b;
+                if (is_sg) F32(pc.wt_ptr).v[gb * 9u + 8u] = 1.0 / (1.0 + exp(-tot));
+                else       F32(pc.log_ptr).v[gb * 256u + wg] = tot;
+            }
+        }
+        return;
+    }
+
+    if (pc.mode == 2u) {
+        // Pure GPU expert dedup for nb <= 4 (1 wg x 64 threads -> XmvbEnt[8*nb] at slot_ptr)
+        const uint tot = nb * 8u;
+        const uint my_eid = (tid < tot) ? U32(pc.eid_ptr).v[tid] : 0xFFFFFFFFu;
+        if (tid < 32u) s_eid[tid] = my_eid;
+        barrier();
+        bool first = (tid < tot);
+        if (first) {
+            for (uint j = 0u; j < tid; ++j) {
+                if (s_eid[j] == my_eid) { first = false; break; }
+            }
+        }
+        const uint out_idx = subgroupExclusiveAdd(first ? 1u : 0u);
+        const uint n_uniq  = subgroupAdd(first ? 1u : 0u);
+        if (first) {
+            uint cnt = 0u;
+            uint tks[4] = uint[4](0u, 0u, 0u, 0u);
+            for (uint j = tid; j < tot; ++j) {
+                if (s_eid[j] == my_eid && cnt < 4u) tks[cnt++] = j;
+            }
+            Ent en = Ent(pc.slot_ptr + uint64_t(out_idx) * 32ul);
+            en.slot = pc.pack_base + uint64_t(my_eid) * uint64_t(pc.slot_bytes);
+            en.n = cnt;
+            en.tk[0] = tks[0]; en.tk[1] = tks[1]; en.tk[2] = tks[2]; en.tk[3] = tks[3];
+            en.pad = 0u;
+        }
+        if (tid >= n_uniq && tid < tot) {
+            Ent en = Ent(pc.slot_ptr + uint64_t(tid) * 32ul);
+            en.slot = 0ul;
+            en.n = 0u;
+        }
+        return;
+    }
+
+    // Mode 1: 1 wave64 per token tk (grid.y = nb)
+    F32 lb = F32(pc.log_ptr);
+    const uint lb0 = tk * 256u;
+    const float v0 = lb.v[lb0 + tid], v1 = lb.v[lb0 + tid + 64u], v2 = lb.v[lb0 + tid + 128u], v3 = lb.v[lb0 + tid + 192u];
+    const float mx = subgroupMax(max(max(v0, v1), max(v2, v3)));
+    float p0 = exp(v0 - mx), p1 = exp(v1 - mx), p2 = exp(v2 - mx), p3 = exp(v3 - mx);
+    const float inv_s = 1.0 / subgroupAdd(p0 + p1 + p2 + p3);
+    p0 *= inv_s; p1 *= inv_s; p2 *= inv_s; p3 *= inv_s;
+
+    uint best_id[8];
+    float best_p[8];
+    float wsum = 0.0;
+    [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+        float lm = p0; uint li = tid;
+        if (p1 > lm) { lm = p1; li = tid + 64u; }
+        if (p2 > lm) { lm = p2; li = tid + 128u; }
+        if (p3 > lm) { lm = p3; li = tid + 192u; }
+        const float gm = subgroupMax(lm);
+        const uint gi = subgroupMin(lm == gm ? li : 0xFFFFFFFFu);
+        best_id[k] = gi;
+        best_p[k] = gm;
+        wsum += gm;
+        if (gi == tid)             p0 = -1.0;
+        else if (gi == tid + 64u)  p1 = -1.0;
+        else if (gi == tid + 128u) p2 = -1.0;
+        else if (gi == tid + 192u) p3 = -1.0;
+    }
+
+    if (tid < 8u) {
+        const uint eid = best_id[tid];
+        const float inv = 1.0 / max(wsum, 1e-12);
+        U32(pc.eid_ptr).v[tk * 8u + tid] = eid;
+        F32(pc.wt_ptr).v[tk * 9u + tid] = best_p[tid] * inv;
+        if (pc.slot_ptr != 0ul) {
+            U64(pc.slot_ptr).v[tk * 8u + tid] = pc.pack_base + uint64_t(eid) * uint64_t(pc.slot_bytes);
+        }
+    }
+}

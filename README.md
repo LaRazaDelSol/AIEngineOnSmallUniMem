@@ -34,6 +34,13 @@ How it gets there, in short (details in [`docs/ARCHITECTURE.md`](docs/ARCHITECTU
   the router is uncertain.
 - **Layer-major prefill.** Prompts are processed in chunks so each expert is read once per chunk, not once per token.
 
+## Qwen4-35B-A3B (second engine)
+
+`runtime-qwen4/` runs [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) entirely out of GDDR6 at 2.65 bpw:
+**87-94 tok/s** for one agent with MTP, **126 tok/s** aggregate across four batched agents, 700-820 tok/s prefill, and
+a 1,048,576-token logical context paged to the SSD (4 agents x 262,144 tokens). Details and measurements:
+[`docs/QWEN4-35B-PS5.md`](docs/QWEN4-35B-PS5.md).
+
 ## Requirements
 
 This project does not include or explain a PS5 jailbreak. You need a console that already boots Linux.
@@ -161,6 +168,7 @@ CI runs these, compiles every shader variant, and compiles the engine with the c
 | path | contents |
 |---|---|
 | [`runtime/`](runtime/) | the engine: `include/ps5lm/flash_engine.hpp` (engine), `src/flash_decode.cpp` (CLI and `--serve`), `shaders/` (GLSL compute), `tools/` (HTTP server, dashboard, pack and quality tools) |
+| [`runtime-qwen4/`](runtime-qwen4/) | the Qwen4-35B-A3B engine (GDDR6-resident, MTP, batched agents, SSD-paged KV): `src/`, `include/ps5lm/`, `shaders/`, `tools/` (server, dashboard, packer) |
 | [`ps5/appliance/`](ps5/appliance/) | boot modes, systemd units, served configuration |
 | [`scripts/`](scripts/) | PC-side sync/build; `scripts/console/`: smoke test, preflight, benchmarks, hardware probes, the low-memory kernel module |
 | [`docs/`](docs/) | design and measurements (start with `ARCHITECTURE.md`) |
@@ -191,8 +199,8 @@ documents cite entries of the project's development ledger as `R1`-`R85`; the le
 The project started in October 2026 as a course project asking whether a 125B model could run usefully on a 16 GB
 console at all. The first answer, from the Python model in `engine/` and the probe battery in `tools/ps5probe/`, was
 "6-10 tokens per second". That estimate assumed 4.5-bit scalar experts, a QLC drive and a 2-3 GiB cache; the custom
-engine, the EXL3 packs, the SN810 and a 12 GiB pool changed each of those. This repository ends at session S35
-(2026-11-13), when the work on Qwen3.8-Flash-Next was finished.
+engine, the EXL3 packs, the SN810 and a 12 GiB pool changed each of those. The Qwen3.8-Flash-Next work ends at session S35
+(2026-11-13); the Qwen4-35B-A3B engine (December 2026) was added afterwards.
 
 ## License and credits
 

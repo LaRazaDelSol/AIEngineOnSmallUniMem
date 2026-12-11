@@ -1,0 +1,224 @@
+#version 450
+// qwen4_idx_select.comp -- Qwen4 QSA Indexer exact top-512 block selection (<=2051 tokens).
+// Reads INT8+scale pooled block keys pk[0..nb-1], scores sum_h relu(q_h . pk_b), radix-selects top 512.
+// Grid: (1, nb_slice, 1), local_size_x = 1024.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+layout(local_size_x = 1024) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer W32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer SCB { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer BMP { uint v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t qi_ptr;     // [nb, 512] f32 indexer Q
+    uint64_t pk_ptr;     // [max_blocks, 33] u32 INT8+scale pooled keys
+    uint64_t sel_ptr;    // [nb, sel_stride] u32 output (sel[0]=count, sel[1..]=pos)
+    uint64_t scr_ptr;    // [max_slices, scr_stride] u32 global score scratch (>4096 blocks)
+    uint64_t pos_ptr;    // [1] u32 base token position
+    uint64_t bmp_ptr;    // optional [(max_blocks+31)/32] coherent u32 block bitmap (0 = off)
+    uint tok0;           // token offset within batch (0 for decode/verify)
+    uint sel_stride;     // u32 stride per token in sel_ptr (2052)
+    uint scr_stride;     // u32 stride per WG in scr_ptr (max_blocks)
+} pc;
+
+const uint TOPB = 512u;
+const uint MAXB = 4096u;
+
+shared vec4 qs[4][32];
+shared uint sc[MAXB];
+shared uint hist[2048];
+shared uint lsel[TOPB];
+shared uint ltie[1024];
+shared uint wsum[16];
+shared uint wsum2[16];
+shared uint bcast[2];
+shared uint lcnt[2];
+
+uint wg_sum(uint v) {
+    uint s = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) wsum[gl_SubgroupID] = s;
+    barrier();
+    uint tot = 0u;
+    for (uint w = 0u; w < gl_NumSubgroups; ++w) tot += wsum[w];
+    barrier();
+    return tot;
+}
+
+void mark_bmp(uint b) {
+    if (pc.bmp_ptr != 0ul) atomicOr(BMP(pc.bmp_ptr).v[b >> 5u], 1u << (b & 31u));
+}
+void mark_tail(uint pos) {
+    if (pc.bmp_ptr == 0ul) return;
+    mark_bmp(pos >> 2u);
+    if ((pos & 3u) == 0u && (pos >> 2u) > 0u) mark_bmp((pos >> 2u) - 1u);
+}
+
+uvec2 radix_pick(uint need) {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint wave = gl_SubgroupID;
+    const uint h0 = hist[2u * tid], h1 = hist[2u * tid + 1u];
+    const uint s = h0 + h1;
+    const uint inc = subgroupInclusiveAdd(s);
+    if (lane == gl_SubgroupSize - 1u) wsum[wave] = inc;
+    barrier();
+    uint off = 0u, tot = 0u;
+    for (uint w = 0u; w < gl_NumSubgroups; ++w) {
+        uint x = wsum[w];
+        if (w < wave) off += x;
+        tot += x;
+    }
+    const uint S0 = tot - (off + inc - s), S1 = S0 - h0, S2 = S1 - h1;
+    if (S1 >= need && S2 < need) { bcast[0] = 2u * tid + 1u; bcast[1] = S2; }
+    else if (S0 >= need && S1 < need) { bcast[0] = 2u * tid; bcast[1] = S1; }
+    barrier();
+    return uvec2(bcast[0], bcast[1]);
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint wave = gl_SubgroupID;
+    const uint tk = pc.tok0 + gl_WorkGroupID.y;
+    const uint pos = U32(pc.pos_ptr).v[0] + tk;
+    const uint nb = (pos + 1u) >> 2u;
+    W32 S = W32(pc.sel_ptr + uint64_t(tk) * uint64_t(pc.sel_stride) * 4ul);
+    if (nb <= TOPB) {
+        if (tid == 0u) S.v[0] = 0u;
+        return;
+    }
+    if (tid < 128u) {
+        V4 Q = V4(pc.qi_ptr + uint64_t(tk) * 2048ul);
+        qs[tid >> 5u][tid & 31u] = Q.v[tid];
+    }
+    barrier();
+
+    const bool big = (nb > MAXB);
+    SCB G = SCB(pc.scr_ptr + uint64_t(gl_WorkGroupID.y) * uint64_t(pc.scr_stride) * 4ul);
+    U32 PK = U32(pc.pk_ptr);
+    for (uint b = tid; b < nb; b += 1024u) {
+        uint base = b * 33u;
+        float d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
+        for (uint k = 0u; k < 32u; ++k) {
+            uint w = PK.v[base + k];
+            vec4 kv = vec4(
+                float(bitfieldExtract(int(w), 0, 8)),
+                float(bitfieldExtract(int(w), 8, 8)),
+                float(bitfieldExtract(int(w), 16, 8)),
+                float(bitfieldExtract(int(w), 24, 8))
+            );
+            d0 += dot(qs[0][k], kv);
+            d1 += dot(qs[1][k], kv);
+            d2 += dot(qs[2][k], kv);
+            d3 += dot(qs[3][k], kv);
+        }
+        float ksc = uintBitsToFloat(PK.v[base + 32u]);
+        float score = (max(d0, 0.0) + max(d1, 0.0) + max(d2, 0.0) + max(d3, 0.0)) * ksc;
+        uint sb = floatBitsToUint(score);
+        if (big) G.v[b] = sb; else sc[b] = sb;
+    }
+    barrier();
+
+    // 3-digit radix select for the 512th largest score
+    uint need = TOPB;
+    hist[tid] = 0u; hist[tid + 1024u] = 0u;
+    barrier();
+    for (uint b = tid; b < nb; b += 1024u) {
+        uint v = big ? G.v[b] : sc[b];
+        atomicAdd(hist[v >> 20u], 1u);
+    }
+    barrier();
+    uvec2 r = radix_pick(need);
+    const uint d1 = r.x; need -= r.y;
+
+    hist[tid] = 0u; hist[tid + 1024u] = 0u;
+    barrier();
+    for (uint b = tid; b < nb; b += 1024u) {
+        uint v = big ? G.v[b] : sc[b];
+        if ((v >> 20u) == d1) atomicAdd(hist[(v >> 9u) & 2047u], 1u);
+    }
+    barrier();
+    r = radix_pick(need);
+    const uint d12 = (d1 << 11u) | r.x; need -= r.y;
+
+    hist[tid] = 0u; hist[tid + 1024u] = 0u;
+    barrier();
+    for (uint b = tid; b < nb; b += 1024u) {
+        uint v = big ? G.v[b] : sc[b];
+        if ((v >> 9u) == d12) atomicAdd(hist[v & 511u], 1u);
+    }
+    barrier();
+    r = radix_pick(need);
+    const uint thr = (d12 << 9u) | r.x;
+    const uint quota = need - r.y;
+
+    if (tid < 2u) lcnt[tid] = 0u;
+    barrier();
+    for (uint b = tid; b < nb; b += 1024u) {
+        uint v = big ? G.v[b] : sc[b];
+        if (v > thr) lsel[atomicAdd(lcnt[0], 1u)] = b;
+        else if (v == thr) { uint k = atomicAdd(lcnt[1], 1u); if (k < 1024u) ltie[k] = b; }
+    }
+    barrier();
+    const uint ngt = lcnt[0], ntie = lcnt[1];
+    const uint tail0 = 4u * nb;
+    if (ntie <= 1024u) {
+        if (tid < ntie) {
+            uint b = ltie[tid];
+            uint rk = 0u;
+            for (uint j = 0u; j < ntie; ++j) rk += (ltie[j] < b) ? 1u : 0u;
+            if (rk < quota) lsel[ngt + rk] = b;
+        }
+        barrier();
+        if (tid < TOPB) {
+            uint b = lsel[tid];
+            uint rk = 0u;
+            for (uint j = 0u; j < TOPB; ++j) rk += (lsel[j] < b) ? 1u : 0u;
+            uint o = 1u + 4u * rk;
+            S.v[o] = 4u * b; S.v[o + 1u] = 4u * b + 1u; S.v[o + 2u] = 4u * b + 2u; S.v[o + 3u] = 4u * b + 3u;
+            mark_bmp(b);
+        }
+        if (tid <= pos - tail0 && tail0 + tid <= pos) S.v[1u + 4u * TOPB + tid] = tail0 + tid;
+        if (tid == 0u) { S.v[0] = 4u * TOPB + (pos + 1u - tail0); mark_tail(pos); }
+        return;
+    }
+
+    // Heavy-tie fallback (>1024 ties at threshold): ordered block-range compaction
+    const uint PER = (nb + 1023u) / 1024u;
+    uint c_gt = 0u, c_eq = 0u;
+    for (uint j = 0u; j < PER; ++j) {
+        uint b = tid * PER + j;
+        if (b < nb) { uint v = big ? G.v[b] : sc[b]; c_gt += (v > thr) ? 1u : 0u; c_eq += (v == thr) ? 1u : 0u; }
+    }
+    const uint tot_gt = wg_sum(c_gt);
+    const uint pg = subgroupExclusiveAdd(c_gt), pe = subgroupExclusiveAdd(c_eq);
+    const uint sg = subgroupAdd(c_gt), se = subgroupAdd(c_eq);
+    if (lane == 0u) { wsum[wave] = sg; wsum2[wave] = se; }
+    barrier();
+    uint og = 0u, oe = 0u;
+    for (uint w = 0u; w < wave; ++w) { og += wsum[w]; oe += wsum2[w]; }
+    uint eq_before = oe + pe;
+    const uint q_rem = TOPB - tot_gt;
+    uint before = og + pg + min(eq_before, q_rem);
+    for (uint j = 0u; j < PER; ++j) {
+        uint b = tid * PER + j;
+        if (b >= nb) break;
+        uint v = big ? G.v[b] : sc[b];
+        bool take = (v > thr);
+        if (!take && v == thr) { take = (eq_before < q_rem); ++eq_before; }
+        if (take) {
+            uint o = 1u + 4u * before;
+            S.v[o] = 4u * b; S.v[o + 1u] = 4u * b + 1u; S.v[o + 2u] = 4u * b + 2u; S.v[o + 3u] = 4u * b + 3u;
+            ++before;
+            mark_bmp(b);
+        }
+    }
+    if (tid <= pos - tail0 && tail0 + tid <= pos) S.v[1u + 4u * TOPB + tid] = tail0 + tid;
+    if (tid == 0u) { S.v[0] = 4u * TOPB + (pos + 1u - tail0); mark_tail(pos); }
+}

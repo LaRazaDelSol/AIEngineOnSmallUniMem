@@ -1,0 +1,100 @@
+#version 460
+// Greedy argmax over n logits; one workgroup of 1024. Writes [token, bits(max)] to out.
+#include "common.glsl"
+layout(local_size_x = 1024) in;
+layout(push_constant) uniform PC { uint64_t logits; uint64_t outp; uint n; uint want_sum; } pc;  // S18: want_sum -> out[2] = sum exp(l - max)
+shared float bv[16];
+shared uint bi[16];
+shared uint hist[16];
+shared uint s_cut;
+shared uint s_cnt;
+void main() {
+    const uint i0 = gl_LocalInvocationID.x;
+    F32 L = F32(pc.logits);
+    float best = -1e30;
+    uint idx = 0u;
+    for (uint i = i0; i < pc.n; i += 1024u) { const float v = L.v[i]; if (v > best) { best = v; idx = i; } }
+    const float m = subgroupMax(best);
+    const uint mi = subgroupMin(best == m ? idx : 0xFFFFFFFFu);
+    if (gl_SubgroupInvocationID == 0u) { bv[gl_SubgroupID] = m; bi[gl_SubgroupID] = mi; }
+    barrier();
+    if (i0 == 0u) {
+        float b = -1e30;
+        uint k = 0u;
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) if (bv[s] > b || (bv[s] == b && bi[s] < k)) { b = bv[s]; k = bi[s]; }
+        F32(pc.outp).v[1] = b;
+        F32(pc.outp).v[0] = uintBitsToFloat(k);
+        bv[0] = b;
+    }
+    if (pc.want_sum == 0u) return;
+    barrier();
+    const float b = bv[0];
+    if (pc.want_sum == 2u) {
+        // Exact GPU top-256 extraction: 16-bin histogram over (b - v) in [0, 15), then two-tier collect.
+        // Writes out[2] = total_cnt (<=256), out[3] = strict_cnt, out[4 + 2*j] = id, out[5 + 2*j] = logit.
+        if (i0 < 16u) hist[i0] = 0u;
+        if (i0 == 0u) s_cnt = 0u;
+        barrier();
+        for (uint i = i0; i < pc.n; i += 1024u) {
+            float d = b - L.v[i];
+            if (d < 15.0) atomicAdd(hist[uint(max(d, 0.0))], 1u);
+        }
+        barrier();
+        if (i0 == 0u) {
+            uint acc = 0u, cut = 0u;
+            for (uint k = 0u; k < 15u; ++k) {
+                if (acc + hist[k] <= 256u) { acc += hist[k]; cut = k + 1u; }
+                else break;
+            }
+            s_cut = cut;
+        }
+        barrier();
+        const uint cut = s_cut;
+        const float fcut = float(cut);
+        if (cut > 0u) {
+            for (uint i = i0; i < pc.n; i += 1024u) {
+                float v = L.v[i];
+                if (b - v < fcut) {
+                    uint p = atomicAdd(s_cnt, 1u);
+                    if (p < 256u) {
+                        F32(pc.outp).v[4u + 2u * p] = uintBitsToFloat(i);
+                        F32(pc.outp).v[5u + 2u * p] = v;
+                    }
+                }
+            }
+        }
+        barrier();
+        const uint n_strict = min(s_cnt, 256u);
+        if (n_strict < 256u && cut < 15u) {
+            for (uint i = i0; i < pc.n; i += 1024u) {
+                float v = L.v[i];
+                float d = b - v;
+                if (d >= fcut && d < fcut + 1.0) {
+                    uint p = atomicAdd(s_cnt, 1u);
+                    if (p < 256u) {
+                        F32(pc.outp).v[4u + 2u * p] = uintBitsToFloat(i);
+                        F32(pc.outp).v[5u + 2u * p] = v;
+                    }
+                }
+            }
+        }
+        barrier();
+        if (i0 == 0u) {
+            F32(pc.outp).v[2] = uintBitsToFloat(min(s_cnt, 256u));
+            F32(pc.outp).v[3] = uintBitsToFloat(n_strict);
+        }
+        return;
+    }
+    // S18 draft confidence: softmax top-1 probability = 1 / sum exp(l - max) (the logits are L2-resident by now)
+    float se = 0.0;
+    for (uint i = i0; i < pc.n; i += 1024u) se += exp(L.v[i] - b);
+    se = subgroupAdd(se);
+    barrier();
+    if (gl_SubgroupInvocationID == 0u) bv[gl_SubgroupID] = se;
+    barrier();
+    if (i0 == 0u) {
+        float t = 0.0;
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) t += bv[s];
+        F32(pc.outp).v[2] = t;
+    }
+}

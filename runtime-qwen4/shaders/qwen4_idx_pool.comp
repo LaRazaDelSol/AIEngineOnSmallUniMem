@@ -1,0 +1,76 @@
+#version 450
+// qwen4_idx_pool.comp -- Pool completed 4-token raw key blocks -> RMSNorm (1+w, BF16) -> RoPE(4*b) -> INT8+scale pk[b].
+// Grid: ((nb + 3) / 4 + 1, 1, 1), local_size_x = 64 (single wave64 per block).
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer W32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer H16 { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16 { uint16_t v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t rk_ptr;    // [1024, 128] f16 raw key ring
+    uint64_t pk_ptr;    // [max_blocks, 33] u32 (32 u32 int8 + 1 f32 scale = 132 B/block)
+    uint64_t knw_ptr;   // [128] bf16 (k_layernorm.weight, 1+w)
+    uint64_t pos_ptr;   // [1] u32 base token position
+    uint nb;               // number of tokens written starting at pos0
+    float rope_theta;      // 1e7
+    uint64_t rk_pos_ptr;   // optional [1024, 4] u32 ring storing per-pos (T,H,W,0)
+} pc;
+
+shared int s_q[128];
+
+float bf16_to_f32(uint16_t b) {
+    return uintBitsToFloat(uint(b) << 16u);
+}
+
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint pos0 = U32(pc.pos_ptr).v[0];
+    const uint b = (pos0 >> 2u) + gl_WorkGroupID.x;
+    const uint c = 4u * b + 3u;
+    if (c < pos0 || c >= pos0 + pc.nb) return;
+
+    H16 R = H16(pc.rk_ptr);
+    float a0 = 0.0, a1 = 0.0;
+    for (uint j = 0u; j < 4u; ++j) {
+        uint rr = ((4u * b + j) & 1023u) * 128u;
+        a0 += float(R.v[rr + lane]);
+        a1 += float(R.v[rr + lane + 64u]);
+    }
+    a0 *= 0.25;
+    a1 *= 0.25;
+    float ss = subgroupAdd(a0 * a0 + a1 * a1);
+    float inv = inversesqrt(ss / 128.0 + 1e-6);
+    a0 = a0 * inv * (1.0 + bf16_to_f32(U16(pc.knw_ptr).v[lane]));
+    a1 = a1 * inv * (1.0 + bf16_to_f32(U16(pc.knw_ptr).v[lane + 64u]));
+
+    float partner = subgroupShuffleXor(a0, 32u);
+    uint pair = lane & 31u;
+    uint rpos = (pc.rk_pos_ptr != 0ul) ? U32(pc.rk_pos_ptr).v[((4u * b) & 1023u) * 4u + (pair % 3u)] : (4u * b);
+    float ang = float(rpos) / pow(pc.rope_theta, float(pair * 2u) / 64.0);
+    float cs = cos(ang), sn = sin(ang);
+    a0 = (lane < 32u) ? (a0 * cs - partner * sn) : (a0 * cs + partner * sn);
+
+    float am = subgroupMax(max(abs(a0), abs(a1)));
+    float sc = (am > 0.0) ? (am / 127.0) : 1.0;
+    s_q[lane] = int(clamp(round(a0 / sc), -127.0, 127.0));
+    s_q[lane + 64u] = int(clamp(round(a1 / sc), -127.0, 127.0));
+    barrier();
+
+    uint base = b * 33u;
+    if (lane < 32u) {
+        W32(pc.pk_ptr).v[base + lane] = (uint(s_q[4u * lane]) & 255u)
+                                      | ((uint(s_q[4u * lane + 1u]) & 255u) << 8u)
+                                      | ((uint(s_q[4u * lane + 2u]) & 255u) << 16u)
+                                      | ((uint(s_q[4u * lane + 3u]) & 255u) << 24u);
+    }
+    if (lane == 32u) W32(pc.pk_ptr).v[base + 32u] = floatBitsToUint(sc);
+}

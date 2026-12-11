@@ -1,0 +1,68 @@
+#version 450
+// qwen4_idx_prep.comp -- Qwen4 QSA Indexer prep: q_layernorm (1+w, BF16) + 64-dim RoPE -> qi, raw key -> rk ring.
+// Grid: (5, nb, 1), local_size_x = 128. WG 0..3 = 4 indexer Q heads, WG 4 = 1 raw K head.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 128) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer W32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer H16 { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16 { uint16_t v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t iqk_ptr;      // [nb, 640] f32 (4x128 Q | 128 raw K)
+    uint64_t qnw_ptr;      // [128] bf16 (q_layernorm.weight, 1+w)
+    uint64_t qi_ptr;       // [nb, 512] f32 output Q
+    uint64_t rk_ptr;       // [1024, 128] f16 raw key ring
+    uint64_t pos_ptr;      // [1] u32 base token position
+    float rope_theta;      // 1e7
+    uint pad0;
+    uint64_t rope_pos_ptr; // optional [nb, 4] u32 (T,H,W,0) 3D mRoPE (0=1D pos)
+    uint64_t rk_pos_ptr;   // optional [1024, 4] u32 ring storing per-pos (T,H,W,0)
+} pc;
+
+shared float s_red[4];
+shared float s_buf[128];
+
+float bf16_to_f32(uint16_t b) {
+    return uintBitsToFloat(uint(b) << 16u);
+}
+
+void main() {
+    const uint hd = gl_WorkGroupID.x;
+    const uint tk = gl_WorkGroupID.y;
+    const uint i  = gl_LocalInvocationID.x;
+    const uint pos = U32(pc.pos_ptr).v[0] + tk;
+
+    float x = F32(pc.iqk_ptr).v[tk * 640u + hd * 128u + i];
+    if (hd == 4u) {
+        H16(pc.rk_ptr).v[(pos & 1023u) * 128u + i] = float16_t(x);
+        if (i < 3u && pc.rk_pos_ptr != 0ul) {
+            uint rp = (pc.rope_pos_ptr != 0ul) ? U32(pc.rope_pos_ptr).v[tk * 4u + i] : pos;
+            W32(pc.rk_pos_ptr).v[(pos & 1023u) * 4u + i] = rp;
+        }
+        return;
+    }
+    float ss = subgroupAdd(x * x);
+    if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = ss;
+    barrier();
+    float tot = 0.0;
+    for (uint t = 0u; t < gl_NumSubgroups; ++t) tot += s_red[t];
+    x = x * inversesqrt(tot / 128.0 + 1e-6) * (1.0 + bf16_to_f32(U16(pc.qnw_ptr).v[i]));
+    s_buf[i] = x;
+    barrier();
+    if (i < 64u) {
+        uint pair = i & 31u;
+        uint rpos = (pc.rope_pos_ptr != 0ul) ? U32(pc.rope_pos_ptr).v[tk * 4u + (pair % 3u)] : pos;
+        float ang = float(rpos) / pow(pc.rope_theta, float(pair * 2u) / 64.0);
+        float c = cos(ang), s = sin(ang);
+        x = (i < 32u) ? (x * c - s_buf[i + 32u] * s) : (x * c + s_buf[i - 32u] * s);
+    }
+    F32(pc.qi_ptr).v[tk * 512u + hd * 128u + i] = x;
+}

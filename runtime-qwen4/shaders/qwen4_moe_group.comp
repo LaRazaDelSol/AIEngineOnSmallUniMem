@@ -1,0 +1,89 @@
+#version 460
+// qwen4_moe_group.comp -- Pure GPU expert-major grouping for prefill (nb <= 128, 256 experts, PT=16).
+// Dispatch: (1, 1, 1) x 256 threads (1 thread per expert). Zero host sync.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer U64 { uint64_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer XlEnt { uint64_t slot; uint n; uint p0; };
+
+layout(push_constant) uniform PC {
+    uint64_t eid_ptr;
+    uint64_t ents_ptr;
+    uint64_t plist_ptr;
+    uint64_t pack_base;
+    uint slot_bytes;
+    uint tot_pairs;
+    uint max_ents;
+    uint pt;
+} pc;
+
+shared uint s_eid[4096];
+shared uint s_cnt[256];
+shared uint s_off[256];
+shared uint s_sg_p[8];
+shared uint s_sg_e[8];
+shared uint s_tot_ents;
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    s_cnt[tid] = 0u;
+    for (uint i = tid; i < pc.tot_pairs; i += 256u) {
+        s_eid[i] = U32(pc.eid_ptr).v[i];
+    }
+    barrier();
+
+    for (uint i = tid; i < pc.tot_pairs; i += 256u) {
+        atomicAdd(s_cnt[s_eid[i]], 1u);
+    }
+    barrier();
+
+    const uint c = s_cnt[tid];
+    const uint ne = (c + pc.pt - 1u) / pc.pt;
+
+    const uint p_in = subgroupExclusiveAdd(c);
+    const uint e_in = subgroupExclusiveAdd(ne);
+    const uint p_sg = subgroupAdd(c);
+    const uint e_sg = subgroupAdd(ne);
+    if (gl_SubgroupInvocationID == 0u) {
+        s_sg_p[gl_SubgroupID] = p_sg;
+        s_sg_e[gl_SubgroupID] = e_sg;
+    }
+    barrier();
+
+    uint p_base = 0u, e_base = 0u;
+    for (uint s = 0u; s < gl_SubgroupID; ++s) {
+        p_base += s_sg_p[s];
+        e_base += s_sg_e[s];
+    }
+    const uint p0 = p_base + p_in;
+    const uint e0 = e_base + e_in;
+    s_off[tid] = p0;
+    if (tid == 255u) s_tot_ents = e0 + ne;
+    barrier();
+
+    for (uint i = tid; i < pc.tot_pairs; i += 256u) {
+        const uint e = s_eid[i];
+        const uint dst = atomicAdd(s_off[e], 1u);
+        U32(pc.plist_ptr).v[dst] = i;
+    }
+
+    for (uint k = 0u; k < ne; ++k) {
+        XlEnt en = XlEnt(pc.ents_ptr + uint64_t(e0 + k) * 16ul);
+        en.slot = (pc.slot_bytes != 0u) ? (pc.pack_base + uint64_t(tid) * uint64_t(pc.slot_bytes)) : U64(pc.pack_base).v[tid];
+        en.n = min(pc.pt, c - k * pc.pt);
+        en.p0 = p0 + k * pc.pt;
+    }
+
+    const uint te = s_tot_ents;
+    for (uint j = te + tid; j < pc.max_ents; j += 256u) {
+        XlEnt en = XlEnt(pc.ents_ptr + uint64_t(j) * 16ul);
+        en.slot = 0ul;
+        en.n = 0u;
+        en.p0 = 0u;
+    }
+}

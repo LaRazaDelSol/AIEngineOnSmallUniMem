@@ -1,0 +1,347 @@
+#version 450
+// qwen4_qsa.comp -- Qwen4-35B-A3B Sparse GQA (16 Q / 2 KV, head_dim=256, partial 25% RoPE, sigmoid output gate).
+// Compile with -DKV_BITS=16 (FP16, 2048 B/pos), -DKV_BITS=8 (INT8, 1040 B/pos), or -DKV_BITS=4 (FWHT Q4, 528 B/pos).
+// Mode 0 (18 wg x 256 threads): q_norm/k_norm (1+w), partial 64-dim RoPE, write K/V to cache at pos.
+// Mode 1 (16 x n_splits wg x 256 threads): Flash-Decoding split-KV partial online-softmax (dense or sparse sel_ptr).
+// Mode 2 (16 wg x 256 threads): combine split-KV partials + inverse FWHT (Q4) + multiply by sigmoid(gate).
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+#ifndef KV_BITS
+#define KV_BITS 16
+#endif
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer W32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer H16 { float16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16 { uint16_t v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t qg_ptr;      // [16, 512] f32 (each head: 256 Q | 256 gate)
+    uint64_t k_ptr;       // [2, 256] f32
+    uint64_t v_ptr;       // [2, 256] f32
+    uint64_t qn_ptr;      // [256] bf16 (q_norm.weight, 1+w)
+    uint64_t kn_ptr;      // [256] bf16 (k_norm.weight, 1+w)
+    uint64_t kv_ptr;      // KV cache per layer (stride 2048/1040/528 B per pos)
+    uint64_t out_ptr;     // [4096] f32 (mode 2 / prefill output)
+    uint64_t idx_ptr;     // split-KV partials buffer: [16, n_splits, 260] f32 (stride 1040 bytes)
+    uint64_t pos_ptr;     // [1] u32 current token position
+    uint n_sel;           // n_splits (>0 for Flash-Decoding split-KV; 0 = single-WG prefill)
+    uint mode;
+    float rope_theta;     // 1e7
+    uint64_t sel_ptr;     // optional sparse token list: sel[0]=count (0=dense), sel[1..count]=pos
+    uint sel_stride;      // u32 stride per token in sel_ptr (for batched prefill)
+    uint pad0;
+    uint64_t kv_map_ptr;  // optional [max_blocks] u32 logical_block -> phys_slot map (0=identity)
+    uint64_t rope_pos_ptr;// optional [nb, 4] u32 (T, H, W, 0) interleaved 3D mRoPE [11,11,10] (0=1D pos+tk)
+} pc;
+
+shared float s_red[8];
+shared float s_red2[2][8];
+shared float s_buf[256];
+shared float s_q[256];
+#if KV_BITS != 16
+shared int s_qb[256];
+#endif
+
+float bf16_to_f32(uint16_t b) {
+    return uintBitsToFloat(uint(b) << 16u);
+}
+
+#if KV_BITS == 8
+void put_kv8(uint64_t addr, float x, uint tid) {
+    float am = subgroupMax(abs(x));
+    if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = am;
+    barrier();
+    float tot = (tid < gl_NumSubgroups) ? s_red[tid] : 0.0;
+    tot = subgroupMax(tot);
+    if (tid == 0u) s_red[0] = (tot > 0.0) ? (tot / 127.0) : 1.0;
+    barrier();
+    float sc = s_red[0];
+    s_qb[tid] = int(clamp(round(x / sc), -127.0, 127.0));
+    barrier();
+    if (tid < 64u) {
+        W32(addr).v[tid] = (uint(s_qb[4u * tid]) & 255u)
+                         | ((uint(s_qb[4u * tid + 1u]) & 255u) << 8u)
+                         | ((uint(s_qb[4u * tid + 2u]) & 255u) << 16u)
+                         | ((uint(s_qb[4u * tid + 3u]) & 255u) << 24u);
+    }
+    if (tid == 64u) W32(addr).v[64] = floatBitsToUint(sc);
+    barrier();
+}
+#elif KV_BITS == 4
+float fwht256(float v, uint tid) {
+    barrier();
+    s_buf[tid] = v;
+    for (uint h = 1u; h < 256u; h <<= 1u) {
+        barrier();
+        if ((tid & h) == 0u) {
+            float a = s_buf[tid], b = s_buf[tid + h];
+            s_buf[tid] = a + b;
+            s_buf[tid + h] = a - b;
+        }
+    }
+    barrier();
+    return s_buf[tid] * 0.0625;
+}
+void put_kv4(uint64_t addr, float v, uint tid) {
+    float ss = subgroupAdd(v * v);
+    if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = ss;
+    barrier();
+    float tot = (tid < gl_NumSubgroups) ? s_red[tid] : 0.0;
+    tot = subgroupAdd(tot);
+    if (tid == 0u) {
+        float rms = sqrt(tot / 256.0);
+        s_red[0] = (rms > 0.0) ? (0.3352 * rms) : 1.0;
+    }
+    barrier();
+    float st = s_red[0];
+    s_qb[tid] = clamp(int(floor(v / st + 8.0)), 0, 15);
+    barrier();
+    if (tid < 32u) {
+        uint w = 0u;
+        for (uint j = 0u; j < 8u; ++j) w |= uint(s_qb[8u * tid + j]) << (4u * j);
+        W32(addr).v[tid] = w;
+    }
+    if (tid == 32u) W32(addr).v[32] = floatBitsToUint(st);
+    barrier();
+}
+vec4 fwht256_w64(vec4 v, uint lane) {
+    v = vec4(v.x + v.y, v.x - v.y, v.z + v.w, v.z - v.w);
+    v = vec4(v.x + v.z, v.y + v.w, v.x - v.z, v.y - v.w);
+    for (uint s = 1u; s < 64u; s <<= 1u) {
+        vec4 o = subgroupShuffleXor(v, s);
+        v = ((lane & s) == 0u) ? (v + o) : (o - v);
+    }
+    return v * 0.0625;
+}
+#endif
+
+void load_kv_vec4(uint p, uint kvh, uint lane, out vec4 kv, out float ksc, out vec4 vv) {
+#if KV_BITS == 16
+    uint64_t k_addr = pc.kv_ptr + uint64_t(p) * 2048ul + uint64_t(kvh) * 512ul;
+    uint d0 = 4u * lane;
+    H16 K = H16(k_addr);
+    H16 V = H16(k_addr + 1024ul);
+    kv = vec4(float(K.v[d0]), float(K.v[d0 + 1u]), float(K.v[d0 + 2u]), float(K.v[d0 + 3u]));
+    ksc = 0.0625;
+    vv = vec4(float(V.v[d0]), float(V.v[d0 + 1u]), float(V.v[d0 + 2u]), float(V.v[d0 + 3u]));
+#elif KV_BITS == 8
+    uint64_t k_addr = pc.kv_ptr + uint64_t(p) * 1040ul + uint64_t(kvh) * 260ul;
+    uint64_t v_addr = k_addr + 520ul;
+    uint kw = U32(k_addr).v[lane];
+    kv = vec4(float(bitfieldExtract(int(kw), 0, 8)), float(bitfieldExtract(int(kw), 8, 8)),
+              float(bitfieldExtract(int(kw), 16, 8)), float(bitfieldExtract(int(kw), 24, 8)));
+    ksc = uintBitsToFloat(U32(k_addr).v[64]) * 0.0625;
+    uint vw = U32(v_addr).v[lane];
+    float vsc = uintBitsToFloat(U32(v_addr).v[64]);
+    vv = vec4(float(bitfieldExtract(int(vw), 0, 8)), float(bitfieldExtract(int(vw), 8, 8)),
+              float(bitfieldExtract(int(vw), 16, 8)), float(bitfieldExtract(int(vw), 24, 8))) * vsc;
+#elif KV_BITS == 4
+    uint64_t k_addr = pc.kv_ptr + uint64_t(p) * 528ul + uint64_t(kvh) * 132ul;
+    uint64_t v_addr = k_addr + 264ul;
+    uint sh = (lane & 1u) * 16u;
+    uint kw = U32(k_addr).v[lane >> 1u] >> sh;
+    kv = vec4(float(kw & 15u), float((kw >> 4u) & 15u), float((kw >> 8u) & 15u), float((kw >> 12u) & 15u)) - 7.5;
+    ksc = uintBitsToFloat(U32(k_addr).v[32]) * 0.0625;
+    uint vw = U32(v_addr).v[lane >> 1u] >> sh;
+    float vsc = uintBitsToFloat(U32(v_addr).v[32]);
+    vv = (vec4(float(vw & 15u), float((vw >> 4u) & 15u), float((vw >> 8u) & 15u), float((vw >> 12u) & 15u)) - 7.5) * vsc;
+#endif
+}
+
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+
+    const uint pos = U32(pc.pos_ptr).v[0];
+
+    if (pc.mode == 0u) {
+        const uint tk = gl_WorkGroupID.y;
+        const uint pos_t = pos + tk;
+        bool is_k = (wg >= 16u);
+        uint h = is_k ? (wg - 16u) : wg;
+        float x = is_k ? F32(pc.k_ptr).v[tk * 512u + h * 256u + tid] : F32(pc.qg_ptr).v[tk * 8192u + h * 512u + tid];
+        float ss = subgroupAdd(x * x);
+        if (gl_SubgroupInvocationID == 0u) s_red[gl_SubgroupID] = ss;
+        barrier();
+        float tot = (tid < gl_NumSubgroups) ? s_red[tid] : 0.0;
+        tot = subgroupAdd(tot);
+        if (tid == 0u) s_red[0] = inversesqrt(tot / 256.0 + 1e-6);
+        barrier();
+        float w = 1.0 + bf16_to_f32(U16(is_k ? pc.kn_ptr : pc.qn_ptr).v[tid]);
+        float xn = x * s_red[0] * w;
+        s_buf[tid] = xn;
+        barrier();
+
+        // Partial 25% RoPE on dims 0..63 (rotate_half: pair (d, d+32)), interleaved 3D mRoPE [11,11,10] -> axis = pair % 3
+        float xr = xn;
+        if (tid < 64u) {
+            uint pair = (tid < 32u) ? tid : (tid - 32u);
+            uint rpos = (pc.rope_pos_ptr != 0ul) ? U32(pc.rope_pos_ptr).v[tk * 4u + (pair % 3u)] : pos_t;
+            float freq = float(rpos) / pow(pc.rope_theta, float(pair * 2u) / 64.0);
+            float c = cos(freq), s = sin(freq);
+            float rh = (tid < 32u) ? -s_buf[tid + 32u] : s_buf[tid - 32u];
+            xr = xn * c + rh * s;
+        }
+
+        if (!is_k) {
+#if KV_BITS == 4
+            xr = fwht256(xr, tid);
+#endif
+            F32(pc.qg_ptr).v[tk * 8192u + h * 512u + tid] = xr;
+        } else {
+            uint mb = (pc.kv_map_ptr != 0ul) ? U32(pc.kv_map_ptr).v[pos_t >> 2u] : 0u;
+            if (pc.kv_map_ptr != 0ul && mb == 0xFFFFFFFFu) return; // defensive: write block must be resident
+            uint wp = (pc.kv_map_ptr != 0ul) ? (mb * 4u + (pos_t & 3u)) : pos_t;
+#if KV_BITS == 16
+            // KV layout per pos: [2 (K,V), 2 heads, 256] f16 -> stride 2048 bytes per pos
+            uint64_t k_addr = pc.kv_ptr + uint64_t(wp) * 2048ul + uint64_t(h) * 512ul;
+            uint64_t v_addr = pc.kv_ptr + uint64_t(wp) * 2048ul + 1024ul + uint64_t(h) * 512ul;
+            H16(k_addr).v[tid] = float16_t(xr);
+            H16(v_addr).v[tid] = float16_t(F32(pc.v_ptr).v[tk * 512u + h * 256u + tid]);
+#elif KV_BITS == 8
+            // KV layout per pos: [2 (K,V), 2 heads, 65 u32 (260 B)] -> stride 1040 bytes per pos
+            uint64_t k_addr = pc.kv_ptr + uint64_t(wp) * 1040ul + uint64_t(h) * 260ul;
+            uint64_t v_addr = pc.kv_ptr + uint64_t(wp) * 1040ul + 520ul + uint64_t(h) * 260ul;
+            put_kv8(k_addr, xr, tid);
+            put_kv8(v_addr, F32(pc.v_ptr).v[tk * 512u + h * 256u + tid], tid);
+#elif KV_BITS == 4
+            // KV layout per pos: [2 (K,V), 2 heads, 33 u32 (132 B)] -> stride 528 bytes per pos
+            uint64_t k_addr = pc.kv_ptr + uint64_t(wp) * 528ul + uint64_t(h) * 132ul;
+            uint64_t v_addr = pc.kv_ptr + uint64_t(wp) * 528ul + 264ul + uint64_t(h) * 132ul;
+            put_kv4(k_addr, fwht256(xr, tid), tid);
+            put_kv4(v_addr, fwht256(F32(pc.v_ptr).v[tk * 512u + h * 256u + tid], tid), tid);
+#endif
+        }
+        return;
+    }
+
+    if (pc.mode == 1u) {
+        // GQA-grouped wave64 attention: grid=(2, n_splits|nb, 1). 4 waves x 2 Q heads = 8 Q heads per KV head, zero inner barriers.
+        const uint kvh = wg;
+        const uint wave = gl_SubgroupID;
+        const uint lane = gl_SubgroupInvocationID;
+        const uint qh0 = kvh * 8u + wave * 2u;
+        const uint qh1 = qh0 + 1u;
+        if (pc.n_sel > 0u) {
+            uint sel_n = (pc.sel_ptr != 0ul) ? U32(pc.sel_ptr).v[0] : 0u;
+            bool use_sel = (sel_n > 0u);
+            uint count = use_sel ? sel_n : (pos + 1u);
+            uint sp = gl_WorkGroupID.y;
+            uint start = (count * sp) / pc.n_sel;
+            uint end   = (count * (sp + 1u)) / pc.n_sel;
+            uint64_t pb0 = pc.idx_ptr + uint64_t(qh0 * pc.n_sel + sp) * 1040ul;
+            uint64_t pb1 = pc.idx_ptr + uint64_t(qh1 * pc.n_sel + sp) * 1040ul;
+            if (start >= end) {
+                if (lane == 0u) {
+                    F32(pb0).v[256] = -1e30; F32(pb0).v[257] = 0.0;
+                    F32(pb1).v[256] = -1e30; F32(pb1).v[257] = 0.0;
+                }
+                return;
+            }
+            vec4 q0 = V4(pc.qg_ptr + uint64_t(qh0) * 2048ul).v[lane];
+            vec4 q1 = V4(pc.qg_ptr + uint64_t(qh1) * 2048ul).v[lane];
+            float m0 = -1e30, l0 = 0.0, m1 = -1e30, l1 = 0.0;
+            vec4 acc0 = vec4(0.0), acc1 = vec4(0.0);
+            for (uint i = start; i < end; ++i) {
+                uint lp = use_sel ? U32(pc.sel_ptr).v[1u + i] : i;
+                uint mb = (pc.kv_map_ptr != 0ul) ? U32(pc.kv_map_ptr).v[lp >> 2u] : 0u;
+                if (pc.kv_map_ptr != 0ul && mb == 0xFFFFFFFFu) continue;
+                uint p = (pc.kv_map_ptr != 0ul) ? (mb * 4u + (lp & 3u)) : lp;
+                vec4 kv, vv; float ksc;
+                load_kv_vec4(p, kvh, lane, kv, ksc, vv);
+                float s0 = subgroupAdd(dot(q0, kv)) * ksc;
+                float s1 = subgroupAdd(dot(q1, kv)) * ksc;
+                float mn0 = max(m0, s0); float a0 = exp(m0 - mn0); float pw0 = exp(s0 - mn0);
+                acc0 = acc0 * a0 + pw0 * vv; l0 = l0 * a0 + pw0; m0 = mn0;
+                float mn1 = max(m1, s1); float a1 = exp(m1 - mn1); float pw1 = exp(s1 - mn1);
+                acc1 = acc1 * a1 + pw1 * vv; l1 = l1 * a1 + pw1; m1 = mn1;
+            }
+            V4(pb0).v[lane] = acc0;
+            V4(pb1).v[lane] = acc1;
+            if (lane == 0u) {
+                F32(pb0).v[256] = m0; F32(pb0).v[257] = l0;
+                F32(pb1).v[256] = m1; F32(pb1).v[257] = l1;
+            }
+            return;
+        }
+
+        const uint tk = gl_WorkGroupID.y;
+        uint64_t sel_base = (pc.sel_ptr != 0ul) ? (pc.sel_ptr + uint64_t(tk) * uint64_t(pc.sel_stride) * 4ul) : 0ul;
+        uint sel_n = (sel_base != 0ul) ? U32(sel_base).v[0] : 0u;
+        bool use_sel = (sel_n > 0u);
+        const uint count_t = use_sel ? sel_n : (pos + tk + 1u);
+        uint64_t qg_tk = pc.qg_ptr + uint64_t(tk) * 32768ul;
+        vec4 q0 = V4(qg_tk + uint64_t(qh0) * 2048ul).v[lane];
+        vec4 q1 = V4(qg_tk + uint64_t(qh1) * 2048ul).v[lane];
+        float m0 = -1e30, l0 = 0.0, m1 = -1e30, l1 = 0.0;
+        vec4 acc0 = vec4(0.0), acc1 = vec4(0.0);
+        for (uint i = 0u; i < count_t; ++i) {
+            uint lp = use_sel ? U32(sel_base).v[1u + i] : i;
+            uint mb = (pc.kv_map_ptr != 0ul) ? U32(pc.kv_map_ptr).v[lp >> 2u] : 0u;
+            if (pc.kv_map_ptr != 0ul && mb == 0xFFFFFFFFu) continue;
+            uint p = (pc.kv_map_ptr != 0ul) ? (mb * 4u + (lp & 3u)) : lp;
+            vec4 kv, vv; float ksc;
+            load_kv_vec4(p, kvh, lane, kv, ksc, vv);
+            float s0 = subgroupAdd(dot(q0, kv)) * ksc;
+            float s1 = subgroupAdd(dot(q1, kv)) * ksc;
+            float mn0 = max(m0, s0); float a0 = exp(m0 - mn0); float pw0 = exp(s0 - mn0);
+            acc0 = acc0 * a0 + pw0 * vv; l0 = l0 * a0 + pw0; m0 = mn0;
+            float mn1 = max(m1, s1); float a1 = exp(m1 - mn1); float pw1 = exp(s1 - mn1);
+            acc1 = acc1 * a1 + pw1 * vv; l1 = l1 * a1 + pw1; m1 = mn1;
+        }
+        vec4 o0 = acc0 / max(l0, 1e-12);
+        vec4 o1 = acc1 / max(l1, 1e-12);
+#if KV_BITS == 4
+        o0 = fwht256_w64(o0, lane);
+        o1 = fwht256_w64(o1, lane);
+#endif
+        vec4 g0 = V4(qg_tk + uint64_t(qh0) * 2048ul + 1024ul).v[lane];
+        vec4 g1 = V4(qg_tk + uint64_t(qh1) * 2048ul + 1024ul).v[lane];
+        o0 *= 1.0 / (1.0 + exp(-g0));
+        o1 *= 1.0 / (1.0 + exp(-g1));
+        uint64_t out_tk = pc.out_ptr + uint64_t(tk) * 16384ul;
+        V4(out_tk + uint64_t(qh0) * 1024ul).v[lane] = o0;
+        V4(out_tk + uint64_t(qh1) * 1024ul).v[lane] = o1;
+        return;
+    }
+
+    if (pc.mode == 2u) {
+        // Flash-Decoding split-KV combine + inverse FWHT (Q4) + sigmoid output gate: workgroups = (16, 1, 1)
+        uint qh = wg;
+        float gate = F32(pc.qg_ptr).v[qh * 512u + 256u + tid];
+        float m_max = -1e30;
+        for (uint sp = 0u; sp < pc.n_sel; ++sp) {
+            uint64_t part_base = pc.idx_ptr + uint64_t(qh * pc.n_sel + sp) * 1040ul;
+            float ls = F32(part_base).v[257];
+            if (ls > 0.0) m_max = max(m_max, F32(part_base).v[256]);
+        }
+        float acc_tot = 0.0;
+        float l_tot = 0.0;
+        for (uint sp = 0u; sp < pc.n_sel; ++sp) {
+            uint64_t part_base = pc.idx_ptr + uint64_t(qh * pc.n_sel + sp) * 1040ul;
+            float ls = F32(part_base).v[257];
+            if (ls > 0.0) {
+                float ms = F32(part_base).v[256];
+                float w = exp(ms - m_max);
+                acc_tot += w * F32(part_base).v[tid];
+                l_tot += w * ls;
+            }
+        }
+        float out_v = acc_tot / max(l_tot, 1e-12);
+#if KV_BITS == 4
+        out_v = fwht256(out_v, tid);
+#endif
+        out_v *= (1.0 / (1.0 + exp(-gate)));
+        F32(pc.out_ptr).v[qh * 256u + tid] = out_v;
+    }
+}

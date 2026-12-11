@@ -30,6 +30,7 @@ from tokenizers import Tokenizer
 IM_END, EOT = 248046, 248044
 STOP_IDS = [IM_END, EOT]
 MODEL_NAME = "qwen3.8-flash-next-ps5"
+MAX_BODY = 64 << 20
 
 
 # ----------------------------------------------------------------------------- engine process
@@ -111,6 +112,8 @@ class Engine:
             self._send(line)
             self.last_info = self.p.stdout.readline().strip()
             return self.last_info
+        except (BrokenPipeError, OSError):
+            return self.last_info
         finally:
             self.lock.release()
 
@@ -157,10 +160,11 @@ def parse_output(text, tools, thinking):
     for t in tools or []:
         fn = t.get("function", t)
         schemas[fn.get("name")] = (fn.get("parameters") or fn.get("input_schema") or {}).get("properties", {})
-    for m in TOOL_RE.finditer(text):
-        name = m.group(1).strip()
-        args = {k.strip(): coerce(v, schemas.get(name, {}).get(k.strip())) for k, v in PARAM_RE.findall(m.group(2))}
-        calls.append({"name": name, "arguments": args})
+    if tools:
+        for m in TOOL_RE.finditer(text):
+            name = m.group(1).strip()
+            args = {k.strip(): coerce(v, schemas.get(name, {}).get(k.strip())) for k, v in PARAM_RE.findall(m.group(2))}
+            calls.append({"name": name, "arguments": args})
     if calls:
         text = text[: text.find("<tool_call>")]
     return reasoning, text.strip(), calls
@@ -231,7 +235,7 @@ class State:
     thinking_default: bool
     effort_default: str = None             # None = the template's own default (xhigh)
     budgets = {"low": 2048, "medium": 8192, "xhigh": 24576}  # S20 default thinking budgets (tokens) per effort
-    default_max = 32768                     # S20: max_tokens when the request gives none (capped by the context left)
+    default_max = 65536                     # S20: max_tokens when the request gives none (capped by the context left)
     turns = []                              # S20: recent finished turns (prompt text/ids + the raw generated ids)
     turns_lock = threading.Lock()
     turns_dir = None                        # S25: the turns on disk, next to the engine's session store (--kv-store)
@@ -523,6 +527,22 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             return False
 
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, HEAD, OPTIONS")
+        self.end_headers()
+
+    def do_HEAD(self):
+        if self.path in ("/health", "/v1/models", "/metrics"):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            return
+        self.send_response(404)
+        self.end_headers()
+
     def do_GET(self):
         if self.path in ("/", "/chat", "/index.html"):  # S17: browser chat page (same origin as the API)
             try:
@@ -536,7 +556,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(page)
             return
         if self.path == "/health":
-            return self._json(200, {"status": "ok", **State.engine.info})
+            return self._json(200, {"status": "ok", "model": MODEL_NAME, **State.engine.info})
         if self.path == "/v1/models":
             return self._json(200, {"object": "list", "data": [{"id": MODEL_NAME, "object": "model", "owned_by": "ps5lm"}]})
         if self.path == "/metrics":
@@ -548,7 +568,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         try:
-            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+            ln = int(self.headers.get("Content-Length", 0) or 0)
+        except ValueError:
+            return self._json(400, {"error": "bad Content-Length"})
+        if ln < 0 or ln > MAX_BODY:
+            return self._json(413, {"error": f"body exceeds {MAX_BODY >> 20} MiB limit"})
+        try:
+            body = json.loads(self.rfile.read(ln) or b"{}")
+            if not isinstance(body, dict):
+                return self._json(400, {"error": "body must be a JSON object"})
         except Exception:
             return self._json(400, {"error": "bad json"})
         try:
@@ -597,12 +625,16 @@ class Handler(BaseHTTPRequestHandler):
                 gone[0] = cancel[0] = True
             return True
 
+        def _on_prog(done, total):
+            if on_progress and on_progress(done, total) is False:
+                gone[0] = cancel[0] = True
+
         with State.engine.lock:
             cur, cur_snaps, left, in_think = ids, snaps, max_new, think
             while True:
                 done, forced, seg = False, False, []
                 # Always drain the generator to the engine's "D" line (keeps the stdin/stdout protocol in sync).
-                for t in State.engine.generate(cur, left, sp, cur_snaps, lambda: cancel[0], on_progress):
+                for t in State.engine.generate(cur, left, sp, cur_snaps, lambda: cancel[0], _on_prog):
                     seg.append(t)
                     if done:
                         continue
@@ -672,7 +704,8 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError(f"prompt is {len(ids)} tokens; the context is {State.engine.info.get('max_ctx')}")
         max_new = min(int(max_new or State.default_max), room)  # S20: thinking needs room (the old default was 1024)
         if budget:
-            budget = min(budget, max(max_new - 256, 1))  # leave room for the answer after a forced end of thinking
+            reserve = min(256, max_new // 2)
+            budget = min(budget, max(max_new - reserve, 1))  # leave room for the answer after a forced end of thinking
         stops = body.get("stop") or body.get("stop_sequences") or []
         stops = [stops] if isinstance(stops, str) else stops
         stream = bool(body.get("stream"))
@@ -711,6 +744,10 @@ class Handler(BaseHTTPRequestHandler):
                     state["sent"] += 1
                 if state["sent"] < len(b):
                     state["lead"] = False
+            if not tools:
+                out = b[state["sent"]:]
+                state["sent"] = len(b)
+                return out, r
             i = b.find("<tool_call>", state["sent"])
             if i >= 0:
                 state["in_tool"] = True
@@ -748,21 +785,22 @@ class Handler(BaseHTTPRequestHandler):
 
         progress = {"t": 0.0}
 
-        def on_progress(done, total):  # S20: long prefills keep the stream alive and show progress
+        def on_progress(done, total):  # S20: long prefills keep the stream alive and show progress; cancel on disconnect
             if not stream or time.time() - progress["t"] < 0.5:
-                return
+                return True
             progress["t"] = time.time()
             if anthropic:
-                self._sse({"type": "ping"}, "ping")
+                return self._sse({"type": "ping"}, "ping")
             elif body.get("ps5lm_progress"):
-                self._sse({"id": rid, "object": "chat.completion.chunk", "created": created, "model": MODEL_NAME,
-                           "choices": [{"index": 0, "delta": {}, "finish_reason": None}], "ps5lm_prefill": {"done": done, "total": total}})
+                return self._sse({"id": rid, "object": "chat.completion.chunk", "created": created, "model": MODEL_NAME,
+                                  "choices": [{"index": 0, "delta": {}, "finish_reason": None}], "ps5lm_prefill": {"done": done, "total": total}})
             else:
                 try:
                     self.wfile.write(f": prefill {done}/{total}\n\n".encode())
                     self.wfile.flush()
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
+                    return True
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return False
 
         def on_delta(d):
             if not stream:
@@ -833,6 +871,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._sse({"id": rid, "object": "chat.completion.chunk", "created": created, "model": MODEL_NAME,
                            "choices": [{"index": 0, "delta": {"tool_calls": [dict(tc, index=i) for i, tc in enumerate(tool_calls)]},
                                         "finish_reason": None}]})
+            elif state["in_tool"]:
+                idx = state["buf"].find("<tool_call>")
+                if idx >= 0:
+                    self._sse({"id": rid, "object": "chat.completion.chunk", "created": created, "model": MODEL_NAME,
+                               "choices": [{"index": 0, "delta": {"content": state["buf"][idx:]}, "finish_reason": None}]})
             self._sse({"id": rid, "object": "chat.completion.chunk", "created": created, "model": MODEL_NAME,
                        "choices": [{"index": 0, "delta": {}, "finish_reason": fr}], "usage": usage})
             self._sse("[DONE]")
@@ -856,7 +899,11 @@ class Handler(BaseHTTPRequestHandler):
             self._sse_start()
         on_delta = (lambda d: self._sse({"id": rid, "object": "text_completion", "model": MODEL_NAME,
                                          "choices": [{"index": 0, "text": d, "finish_reason": None}]})) if stream else (lambda d: True)
-        text, finish, st, _ = self.run(ids, [len(ids)], body.get("max_tokens", 256), sampling(body), stops, on_delta)
+        room = int(State.engine.info.get("max_ctx", 2048)) - len(ids) - 1
+        if room < 1:
+            raise ValueError(f"prompt is {len(ids)} tokens; the context is {State.engine.info.get('max_ctx')}")
+        max_new = min(int(body.get("max_tokens") or State.default_max), room)
+        text, finish, st, _ = self.run(ids, [len(ids)], max_new, sampling(body), stops, on_delta)
         usage = {"prompt_tokens": len(ids), "completion_tokens": int(st.get("gen", 0))}
         if stream:
             self._sse({"id": rid, "object": "text_completion", "model": MODEL_NAME,
@@ -889,7 +936,7 @@ def main():
     ap.set_defaults(thinking=True)  # S20: thinking on by default (context is no longer the constraint)
     ap.add_argument("--effort", default=None, help="default reasoning effort: low | medium | xhigh (default: the template's, xhigh)")
     ap.add_argument("--think-budgets", default="2048,8192,24576", help="default thinking budgets (tokens) for low,medium,xhigh; 0 = none")
-    ap.add_argument("--default-max-tokens", type=int, default=32768, help="max_tokens when a request gives none (capped by the context)")
+    ap.add_argument("--default-max-tokens", type=int, default=65536, help="max_tokens when a request gives none (capped by the context)")
     a, extra = ap.parse_known_args()  # S20: unknown arguments go to the engine (PS5LM_ARGS=... --kv k8v4 --kv-base 16384)
     if extra:
         a.engine_args = (a.engine_args + " " + " ".join(extra)).strip()

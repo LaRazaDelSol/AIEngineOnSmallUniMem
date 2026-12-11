@@ -1,0 +1,276 @@
+#version 460
+// qwen4_gdn.comp -- High-speed 512-thread single-pass Gated DeltaNet for Qwen4-35B-A3B.
+// 16 K-heads x 128 (2x repeated -> 32 V-heads x 128), conv1d k=4 (8192 ch), output_gate_type='sigmoid'.
+// Mode 0 (16 wg x 512 threads): conv1d k=4 + silu on qkv[8192], updating conv_state[3, 8192] in-place.
+// Mode 1 (32 wg x 512 threads): 128 V-dims x 4 K-quarters. Reads S[32,128,128] ONCE into sr[32] registers,
+//        writes S ONCE (2x less GDDR6 traffic than 2-pass), coalesced f16vec4 in_proj_a/b, plain RMSNorm * sigmoid(z).
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 512) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer H16V4 { f16vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16 { uint16_t v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t a_ptr;   // mode 0: qkv[8192] f32 (in/out); mode 1: qkv_conv[8192] f32
+    uint64_t b_ptr;   // mode 0: conv_w[8192,4] bf16;    mode 1: z[4096] f32
+    uint64_t c_ptr;   // mode 0: conv_state_in[3,8192];  mode 1: x_in[2048] f32
+    uint64_t d_ptr;   // mode 0: conv_state_out[3,8192]; mode 1: in_proj_a[32,2048] f16
+    uint64_t e_ptr;   // mode 1: in_proj_b[32,2048] f16
+    uint64_t f_ptr;   // mode 1: A_log[32] bf16
+    uint64_t g_ptr;   // mode 1: dt_bias[32] bf16
+    uint64_t h_ptr;   // mode 1: norm_w[128] bf16 (plain weight, NOT 1+w)
+    uint64_t s_ptr;   // mode 1: S_in[32, 128, 128] f32
+    uint64_t s_out;   // mode 1: S_out[32, 128, 128] f32 (may equal s_ptr)
+    uint64_t o_ptr;   // mode 1/3: out[nb, 4096] f32
+    uint mode;
+    uint nb;
+} pc;
+
+shared float qs[128];
+shared float ks[128];
+shared float part[4][128];
+shared float red_a[8];
+shared float red_b[8];
+shared float s_ab[2];
+
+float bf16(uint16_t u) { return uintBitsToFloat(uint(u) << 16u); }
+float silu(float x) { return x / (1.0 + exp(-x)); }
+float sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }
+float softplus(float x) { return (x > 20.0) ? x : log(1.0 + exp(x)); }
+
+void main() {
+    const uint wg = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationID.x;
+
+    if (pc.mode == 0u) {
+        // Dispatch 16 wg x 512 threads = 8192 channels
+        const uint ch = wg * 512u + tid;
+        F32 qkv = F32(pc.a_ptr);
+        U16 cw  = U16(pc.b_ptr);
+        F32 sti = F32(pc.c_ptr);
+        F32 sto = F32(pc.d_ptr != 0ul ? pc.d_ptr : pc.c_ptr);
+        const float x0 = sti.v[0u * 8192u + ch];
+        const float x1 = sti.v[1u * 8192u + ch];
+        const float x2 = sti.v[2u * 8192u + ch];
+        const float x3 = qkv.v[ch];
+        sto.v[0u * 8192u + ch] = x1;
+        sto.v[1u * 8192u + ch] = x2;
+        sto.v[2u * 8192u + ch] = x3;
+        const float acc = x0 * bf16(cw.v[ch * 4u + 0u])
+                        + x1 * bf16(cw.v[ch * 4u + 1u])
+                        + x2 * bf16(cw.v[ch * 4u + 2u])
+                        + x3 * bf16(cw.v[ch * 4u + 3u]);
+        qkv.v[ch] = silu(acc);
+        return;
+    }
+
+    if (pc.mode == 2u) {
+        // Batched in-place conv1d for pc.nb tokens: 16 wg x 512 threads = 8192 channels
+        const uint ch = wg * 512u + tid;
+        F32 qkv = F32(pc.a_ptr);
+        U16 cw  = U16(pc.b_ptr);
+        F32 sti = F32(pc.c_ptr);
+        F32 sto = F32(pc.d_ptr != 0ul ? pc.d_ptr : pc.c_ptr);
+        float x0 = sti.v[0u * 8192u + ch];
+        float x1 = sti.v[1u * 8192u + ch];
+        float x2 = sti.v[2u * 8192u + ch];
+        const float w0 = bf16(cw.v[ch * 4u + 0u]);
+        const float w1 = bf16(cw.v[ch * 4u + 1u]);
+        const float w2 = bf16(cw.v[ch * 4u + 2u]);
+        const float w3 = bf16(cw.v[ch * 4u + 3u]);
+        for (uint b = 0u; b < pc.nb; ++b) {
+            const uint off = b * 8192u + ch;
+            const float x3 = qkv.v[off];
+            qkv.v[off] = silu(x0 * w0 + x1 * w1 + x2 * w2 + x3 * w3);
+            x0 = x1; x1 = x2; x2 = x3;
+        }
+        sto.v[0u * 8192u + ch] = x0;
+        sto.v[1u * 8192u + ch] = x1;
+        sto.v[2u * 8192u + ch] = x2;
+        return;
+    }
+
+    if (pc.mode == 3u) {
+        // Batched in-place GDN recurrence for pc.nb tokens: keeps S in sr[32] registers across all tokens
+        const uint vh = wg;
+        const uint kh = vh >> 1u;
+        const uint j  = tid & 127u;
+        const uint kq = tid >> 7u;
+        const uint k0 = kq * 32u;
+        F32 C = F32(pc.a_ptr);
+        V4 Xin = V4(pc.c_ptr);
+        const vec4 wa_v = vec4(H16V4(pc.d_ptr + uint64_t(vh) * 4096ul).v[tid]);
+        const vec4 wb_v = vec4(H16V4(pc.e_ptr + uint64_t(vh) * 4096ul).v[tid]);
+        const float alog = (tid == 0u) ? bf16(U16(pc.f_ptr).v[vh]) : 0.0;
+        const float dtb  = (tid == 0u) ? bf16(U16(pc.g_ptr).v[vh]) : 0.0;
+        const float nw   = (kq == 0u)  ? bf16(U16(pc.h_ptr).v[j])  : 0.0;
+        F32 S  = F32(pc.s_ptr + uint64_t(vh) * 65536ul);
+        F32 SO = F32((pc.s_out != 0ul ? pc.s_out : pc.s_ptr) + uint64_t(vh) * 65536ul);
+        float sr[32];
+        [[unroll]] for (uint i = 0u; i < 32u; ++i) sr[i] = S.v[(k0 + i) * 128u + j];
+
+        for (uint b = 0u; b < pc.nb; ++b) {
+            const vec4 xv = Xin.v[b * 512u + tid];
+            const float sa = subgroupAdd(dot(wa_v, xv));
+            const float sb_v = subgroupAdd(dot(wb_v, xv));
+            if (gl_SubgroupInvocationID == 0u) {
+                red_a[gl_SubgroupID] = sa;
+                red_b[gl_SubgroupID] = sb_v;
+            }
+            const uint cbase = b * 8192u;
+            float qv = 0.0, kv_in = 0.0;
+            if (kq == 0u) {
+                qv = C.v[cbase + kh * 128u + j];
+                kv_in = C.v[cbase + 2048u + kh * 128u + j];
+            }
+            const float sq = subgroupAdd(qv * qv);
+            const float sk = subgroupAdd(kv_in * kv_in);
+            if (gl_SubgroupInvocationID == 0u && gl_SubgroupID < 2u) {
+                part[0][gl_SubgroupID] = sq;
+                part[1][gl_SubgroupID] = sk;
+            }
+            barrier();
+
+            if (tid == 0u) {
+                float ta = 0.0, tb = 0.0;
+                [[unroll]] for (uint s = 0u; s < 8u; ++s) { ta += red_a[s]; tb += red_b[s]; }
+                s_ab[0] = exp(-exp(alog) * softplus(ta + dtb));
+                s_ab[1] = sigmoid(tb);
+            }
+            if (kq == 0u) {
+                qs[j] = qv * inversesqrt(part[0][0] + part[0][1] + 1e-6) * 0.08838834764831845;
+                ks[j] = kv_in * inversesqrt(part[1][0] + part[1][1] + 1e-6);
+            }
+            barrier();
+
+            const float decay = s_ab[0];
+            const float beta  = s_ab[1];
+            float kv_part = 0.0;
+            [[unroll]] for (uint i = 0u; i < 32u; ++i) kv_part += sr[i] * ks[k0 + i];
+            part[kq][j] = kv_part * decay;
+            barrier();
+
+            const float vv = C.v[cbase + 4096u + vh * 128u + j];
+            const float delta = (vv - (part[0][j] + part[1][j] + part[2][j] + part[3][j])) * beta;
+            barrier();
+
+            float o_part = 0.0;
+            [[unroll]] for (uint i = 0u; i < 32u; ++i) {
+                const uint kk = k0 + i;
+                const float sv = sr[i] * decay + ks[kk] * delta;
+                sr[i] = sv;
+                o_part += sv * qs[kk];
+            }
+            part[kq][j] = o_part;
+            barrier();
+
+            const float o = (kq == 0u) ? (part[0][j] + part[1][j] + part[2][j] + part[3][j]) : 0.0;
+            const float so = subgroupAdd(o * o);
+            if (gl_SubgroupInvocationID == 0u && gl_SubgroupID < 2u) red_a[gl_SubgroupID] = so;
+            barrier();
+            if (kq == 0u) {
+                const float r = inversesqrt((red_a[0] + red_a[1]) / 128.0 + 1e-6);
+                const uint ob = b * 4096u + vh * 128u + j;
+                const float zv = F32(pc.b_ptr).v[ob];
+                F32(pc.o_ptr).v[ob] = o * r * nw * sigmoid(zv);
+            }
+            barrier();
+        }
+        [[unroll]] for (uint i = 0u; i < 32u; ++i) SO.v[(k0 + i) * 128u + j] = sr[i];
+        return;
+    }
+
+    // Mode 1: Dispatch 32 wg (V-heads) x 512 threads (128 V-dims j x 4 K-quarters kq)
+    const uint vh = wg;
+    const uint kh = vh >> 1u;
+    const uint j  = tid & 127u;
+    const uint kq = tid >> 7u;
+    F32 C = F32(pc.a_ptr);
+
+    // 1. Coalesced 1-vec4-per-thread in_proj_a & in_proj_b (2048 floats = 512 vec4s)
+    const vec4 xv = V4(pc.c_ptr).v[tid];
+    H16V4 Wa = H16V4(pc.d_ptr + uint64_t(vh) * 4096ul);
+    H16V4 Wb = H16V4(pc.e_ptr + uint64_t(vh) * 4096ul);
+    const float sa = subgroupAdd(dot(vec4(Wa.v[tid]), xv));
+    const float sb_v = subgroupAdd(dot(vec4(Wb.v[tid]), xv));
+    if (gl_SubgroupInvocationID == 0u) {
+        red_a[gl_SubgroupID] = sa;
+        red_b[gl_SubgroupID] = sb_v;
+    }
+
+    // 2. L2-norm q and k in parallel (kq == 0 -> subgroups 0 & 1)
+    float qv = 0.0, kv_in = 0.0;
+    if (kq == 0u) {
+        qv = C.v[kh * 128u + j];
+        kv_in = C.v[2048u + kh * 128u + j];
+    }
+    const float sq = subgroupAdd(qv * qv);
+    const float sk = subgroupAdd(kv_in * kv_in);
+    if (gl_SubgroupInvocationID == 0u && gl_SubgroupID < 2u) {
+        part[0][gl_SubgroupID] = sq;
+        part[1][gl_SubgroupID] = sk;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        float ta = 0.0, tb = 0.0;
+        [[unroll]] for (uint s = 0u; s < 8u; ++s) { ta += red_a[s]; tb += red_b[s]; }
+        const float alog = bf16(U16(pc.f_ptr).v[vh]);
+        const float dtb  = bf16(U16(pc.g_ptr).v[vh]);
+        s_ab[0] = exp(-exp(alog) * softplus(ta + dtb));
+        s_ab[1] = sigmoid(tb);
+    }
+    if (kq == 0u) {
+        qs[j] = qv * inversesqrt(part[0][0] + part[0][1] + 1e-6) * 0.08838834764831845;
+        ks[j] = kv_in * inversesqrt(part[1][0] + part[1][1] + 1e-6);
+    }
+    barrier();
+
+    const float decay = s_ab[0];
+    const float beta  = s_ab[1];
+    F32 S  = F32(pc.s_ptr + uint64_t(vh) * 65536ul);
+    F32 SO = F32((pc.s_out != 0ul ? pc.s_out : pc.s_ptr) + uint64_t(vh) * 65536ul);
+    const uint k0 = kq * 32u;
+
+    // 3. Single-pass state read into sr[32] registers -> kv_mem -> delta -> update -> single-pass write
+    float sr[32];
+    [[unroll]] for (uint i = 0u; i < 32u; ++i) sr[i] = S.v[(k0 + i) * 128u + j];
+    float kv_part = 0.0;
+    [[unroll]] for (uint i = 0u; i < 32u; ++i) kv_part += sr[i] * ks[k0 + i];
+    part[kq][j] = kv_part * decay;
+    barrier();
+
+    const float vv = C.v[4096u + vh * 128u + j];
+    const float delta = (vv - (part[0][j] + part[1][j] + part[2][j] + part[3][j])) * beta;
+    barrier();
+
+    float o_part = 0.0;
+    [[unroll]] for (uint i = 0u; i < 32u; ++i) {
+        const uint kk = k0 + i;
+        const float sv = sr[i] * decay + ks[kk] * delta;
+        SO.v[kk * 128u + j] = sv;
+        o_part += sv * qs[kk];
+    }
+    part[kq][j] = o_part;
+    barrier();
+
+    // 4. Plain-weight RMSNormGated * sigmoid(z)
+    const float o = (kq == 0u) ? (part[0][j] + part[1][j] + part[2][j] + part[3][j]) : 0.0;
+    const float so = subgroupAdd(o * o);
+    if (gl_SubgroupInvocationID == 0u && gl_SubgroupID < 2u) red_a[gl_SubgroupID] = so;
+    barrier();
+    if (kq == 0u) {
+        const float r = inversesqrt((red_a[0] + red_a[1]) / 128.0 + 1e-6);
+        const float nw = bf16(U16(pc.h_ptr).v[j]);
+        const float zv = F32(pc.b_ptr).v[vh * 128u + j];
+        F32(pc.o_ptr).v[vh * 128u + j] = o * r * nw * sigmoid(zv);
+    }
+}

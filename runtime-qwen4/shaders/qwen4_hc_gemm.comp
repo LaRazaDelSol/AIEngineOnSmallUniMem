@@ -1,0 +1,173 @@
+#version 460
+// qwen4_hc_gemm.comp -- Register-prefetched packed-FP16 LDS-tiled GEMM for Qwen4 Hyper-Connections.
+// BM=32, BN=32, BK=32, NT=64 (4x4 thread tile, register prefetching).
+// Mode 0: W_down[256,8192] + W_inj[4,8192] @ x_norm[nb,8192] -> hc_z[nb,256] (silu), hc_inj[nb,4] (2*sigmoid).
+//         Grid: (use_combine ? 9 : 8, ceil(nb/32), 1), local_size_x = 64.
+// Mode 1: Fused 4-stream W_up[4,2048,256] @ hc_z[nb,256] -> sigmoid * x_norm -> x_in[nb,2048].
+//         Grid: (64, ceil(nb/32), 1), local_size_x = 64.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 128) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer H16V4 { f16vec4 v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t a_ptr;
+    uint64_t b_ptr;
+    uint64_t c_ptr;
+    uint64_t d_ptr;
+    uint64_t e_ptr;
+    uint mode;
+    float eps;
+    uint nb;
+} pc;
+
+const uint WK = 36u;
+const uint XK = 68u;
+shared f16vec2 Wk[16u * WK];
+shared f16vec2 Xk[16u * XK];
+
+void mma_step(inout float acc[4][4], uint pg, uint cg) {
+    f16vec2 ah[4][4];
+    [[unroll]] for (uint i = 0u; i < 4u; ++i)
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) ah[i][j] = f16vec2(0.0);
+    [[unroll]] for (uint kp = 0u; kp < 16u; ++kp) {
+        f16vec2 w2[4], x2[4];
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) w2[j] = Wk[kp * WK + cg * 4u + j];
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) x2[i] = Xk[kp * XK + pg * 4u + i];
+        [[unroll]] for (uint i = 0u; i < 4u; ++i)
+            [[unroll]] for (uint j = 0u; j < 4u; ++j)
+                ah[i][j] = fma(w2[j], x2[i], ah[i][j]);
+    }
+    [[unroll]] for (uint i = 0u; i < 4u; ++i)
+        [[unroll]] for (uint j = 0u; j < 4u; ++j)
+            acc[i][j] += float(ah[i][j].x) + float(ah[i][j].y);
+}
+
+void stage_lds(f16vec4 wr[2], vec4 xr[4], uint wrw, uint wkp, uint xtk, uint xkp) {
+    [[unroll]] for (uint q = 0u; q < 2u; ++q) {
+        Wk[(wkp + q * 2u) * WK + wrw] = wr[q].xy;
+        Wk[(wkp + q * 2u + 1u) * WK + wrw] = wr[q].zw;
+    }
+    [[unroll]] for (uint q = 0u; q < 4u; ++q) {
+        Xk[(xkp + q * 2u) * XK + xtk] = f16vec2(xr[q].xy);
+        Xk[(xkp + q * 2u + 1u) * XK + xtk] = f16vec2(xr[q].zw);
+    }
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint wg = gl_WorkGroupID.x;
+    const uint b0 = gl_WorkGroupID.y * 64u;
+    const uint nb = pc.nb;
+    const uint bn = (b0 < nb) ? min(64u, nb - b0) : 0u;
+    if (bn == 0u) return;
+
+    const uint pg = tid & 15u;
+    const uint cg = tid >> 4u;
+    const uint wrw = tid >> 2u;
+    const uint wk4 = (tid & 3u) * 2u;
+    const uint wkp = (tid & 3u) * 4u;
+    const uint xtk = tid >> 1u;
+    const uint xk4 = (tid & 1u) * 4u;
+    const uint xkp = (tid & 1u) * 8u;
+    const bool xok = xtk < bn;
+
+    if (pc.mode == 0u) {
+        const bool is_inj = (wg == 8u);
+        const uint r0 = is_inj ? 0u : (wg * 32u);
+        const uint nr = is_inj ? 4u : 32u;
+        const bool wok = wrw < nr;
+        H16V4 W = H16V4((is_inj ? pc.c_ptr : pc.b_ptr) + uint64_t(r0 + wrw) * 16384ul);
+        V4 X = V4(pc.a_ptr + uint64_t(b0 + xtk) * 32768ul);
+
+        f16vec4 wr[2]; vec4 xr[4];
+        for (uint q = 0u; q < 2u; ++q) wr[q] = wok ? W.v[wk4 + q] : f16vec4(0.0);
+        for (uint q = 0u; q < 4u; ++q) xr[q] = xok ? X.v[xk4 + q] : vec4(0.0);
+        float acc[4][4];
+        for (uint i = 0u; i < 4u; ++i) for (uint j = 0u; j < 4u; ++j) acc[i][j] = 0.0;
+
+        for (uint ks = 0u; ks < 256u; ++ks) {
+            stage_lds(wr, xr, wrw, wkp, xtk, xkp);
+            barrier();
+            if (ks + 1u < 256u) {
+                const uint nk4 = (ks + 1u) * 8u;
+                for (uint q = 0u; q < 2u; ++q) wr[q] = wok ? W.v[nk4 + wk4 + q] : f16vec4(0.0);
+                for (uint q = 0u; q < 4u; ++q) xr[q] = xok ? X.v[nk4 + xk4 + q] : vec4(0.0);
+            }
+            mma_step(acc, pg, cg);
+            barrier();
+        }
+
+        const uint c0 = cg * 4u;
+        for (uint i = 0u; i < 4u; ++i) {
+            const uint lt = pg * 4u + i;
+            if (lt < bn) {
+                const uint gb = b0 + lt;
+                for (uint j = 0u; j < 4u; ++j) {
+                    const uint rc = c0 + j;
+                    if (rc < nr) {
+                        const float v = acc[i][j] * 0.25;
+                        if (is_inj) F32(pc.e_ptr).v[gb * 4u + rc] = 2.0 / (1.0 + exp(-v));
+                        else        F32(pc.d_ptr).v[gb * 256u + r0 + rc] = v / (1.0 + exp(-v));
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // Mode 1: Fused 4-stream W_up[4, 2048, 256] @ hc_z[nb, 256] -> x_in[nb, 2048]
+    const uint ch0 = wg * 32u;
+    V4 Z = V4(pc.c_ptr + uint64_t(b0 + xtk) * 1024ul);
+    F32 xn = F32(pc.a_ptr);
+    float sum_m[4][4];
+    for (uint i = 0u; i < 4u; ++i) for (uint j = 0u; j < 4u; ++j) sum_m[i][j] = 0.0;
+
+    for (uint s = 0u; s < 4u; ++s) {
+        const uint row_base = s * 2048u + ch0;
+        H16V4 W = H16V4(pc.b_ptr + uint64_t(row_base + wrw) * 512ul);
+        f16vec4 wr[2]; vec4 zr[4];
+        for (uint q = 0u; q < 2u; ++q) wr[q] = W.v[wk4 + q];
+        for (uint q = 0u; q < 4u; ++q) zr[q] = xok ? Z.v[xk4 + q] : vec4(0.0);
+        float acc[4][4];
+        for (uint i = 0u; i < 4u; ++i) for (uint j = 0u; j < 4u; ++j) acc[i][j] = 0.0;
+
+        for (uint ks = 0u; ks < 8u; ++ks) {
+            stage_lds(wr, zr, wrw, wkp, xtk, xkp);
+            barrier();
+            if (ks + 1u < 8u) {
+                const uint nk4 = (ks + 1u) * 8u;
+                for (uint q = 0u; q < 2u; ++q) wr[q] = W.v[nk4 + wk4 + q];
+                for (uint q = 0u; q < 4u; ++q) zr[q] = xok ? Z.v[nk4 + xk4 + q] : vec4(0.0);
+            }
+            mma_step(acc, pg, cg);
+            barrier();
+        }
+        const uint c0 = cg * 4u;
+        for (uint i = 0u; i < 4u; ++i) {
+            const uint lt = pg * 4u + i;
+            if (lt < bn) {
+                const uint gb = b0 + lt;
+                for (uint j = 0u; j < 4u; ++j) {
+                    const float wm = 1.0 / (1.0 + exp(-acc[i][j]));
+                    sum_m[i][j] += wm * xn.v[gb * 8192u + row_base + c0 + j];
+                }
+            }
+        }
+    }
+    const uint c0 = cg * 4u;
+    for (uint i = 0u; i < 4u; ++i) {
+        const uint lt = pg * 4u + i;
+        if (lt < bn) {
+            const uint gb = b0 + lt;
+            for (uint j = 0u; j < 4u; ++j)
+                F32(pc.d_ptr).v[gb * 2048u + ch0 + c0 + j] = sum_m[i][j] * 0.25;
+        }
+    }
+}

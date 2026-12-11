@@ -1,0 +1,23 @@
+#version 460
+// S36 EXL3 dense linear, input side: xt[n] = H128(x * suh)[n] / sqrt(128), n over the input dim (grid = dim / 128).
+// x f32, suh f16. The matvec (exl3_xmv, one "expert" = this tensor) then runs in the transformed domain.
+#include "exl3_common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant) uniform PC { uint64_t x; uint64_t suh; uint64_t xt; uint rnd; uint ns; uint xs; uint ts; } pc;
+// S36 batch: grid y = token, x at x + y * xs floats, xt at xt + y * ts floats (rnd/ns unused here, shared layout)
+shared float sh[128];
+
+void main() {
+    const uint i = gl_LocalInvocationID.x, n = gl_WorkGroupID.x * 128u + i, tk = gl_WorkGroupID.y;
+    float v = F32(pc.x).v[tk * pc.xs + n] * float(H16(pc.suh).v[n]);
+    sh[i] = v;
+    barrier();
+    [[unroll]] for (uint h = 1u; h < 128u; h <<= 1) {
+        const float o = sh[i ^ h];
+        barrier();
+        v = (i & h) == 0u ? v + o : o - v;
+        sh[i] = v;
+        barrier();
+    }
+    F32(pc.xt).v[tk * pc.ts + n] = v * RSQRT128;
+}

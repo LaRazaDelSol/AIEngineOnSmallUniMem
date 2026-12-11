@@ -8,6 +8,7 @@
 #   bash scripts/console/model_switch.sh qwen4-resident-k4  # Qwen4-35B-A3B 2.65bpw K4 trunk (+346 MiB KV, faster decode)
 #   bash scripts/console/model_switch.sh qwen4-hybrid       # Qwen4-35B-A3B 3.17bpw (resident + shared GDDR6 pool)
 #   bash scripts/console/model_switch.sh qwen4-hybrid-k4    # Qwen4-35B-A3B 3.17bpw + K4 trunk (M4+M5)
+#   bash scripts/console/model_switch.sh stop               # Stop everything and free the memory
 #   bash scripts/console/model_switch.sh status             # Show active engine, port listeners, and free RAM/disk
 set -euo pipefail
 
@@ -86,6 +87,12 @@ case "$MODE" in
     echo "=== Health (:8081) ==="
     curl -s -m 2 http://127.0.0.1:8081/metrics || echo "(not responding)"
     echo ""
+    ;;
+
+  stop)
+    echo "Stopping every engine, server and dashboard..."
+    stop_all
+    echo "Stopped. If a systemd unit restarts it (ps5lm-server, ps5lm-glm, ps5lm-qwen4), also: sudo systemctl stop <unit>"
     ;;
 
   glm)
@@ -174,7 +181,7 @@ case "$MODE" in
     ;;
 
   *)
-    echo "Usage: $0 {status|glm|qwen-flash-next|qwen4-resident|qwen4-resident-k4|qwen4-hybrid|qwen4-hybrid-k4}" >&2
+    echo "Usage: $0 {status|stop|glm|qwen-flash-next|qwen4-resident|qwen4-resident-k4|qwen4-hybrid|qwen4-hybrid-k4}" >&2
     exit 2
     ;;
 esac

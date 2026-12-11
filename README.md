@@ -56,19 +56,20 @@ Two more forks of the same engine core, built after the Qwen work:
 
 ## Quick start (Qwen4, Qwen3.8 or GLM)
 
-After the one-time kernel and boot setup in [Setup](#setup) step 1 (Linux on the console, boot parameters, soft reboot),
-one script does the rest, on the console, from a checkout at `~/ps5lm/src`:
+Full guide with a model comparison and troubleshooting: **[`docs/SETUP.md`](docs/SETUP.md)**. The short version:
+
+1. One time, by hand (needs a soft reboot): install packages and set the boot parameters, see [Setup](#setup) step 1.
+2. Then, on the console, from a checkout at `~/ps5lm/src`:
 
 ```bash
-bash scripts/setup.sh doctor          # checks kernel, boot parameters, tools, disk; tells you exactly what is missing
-bash scripts/setup.sh all qwen4       # build, download, pack, serve   (or: qwen38, glm)
+bash scripts/setup.sh doctor          # checks everything and prints the exact fix for each problem
+bash scripts/setup.sh all qwen4       # build, download, pack, serve (or: qwen38, glm)
 ```
 
-It skips whatever is already done, refuses to build or download next to a running engine, refuses to download
-without disk headroom, and ends with the dashboard (`:8080`) and API (`:8081`) addresses. Switch models later with
-`bash scripts/console/model_switch.sh status` or the dashboard's model cards. Sizes: Qwen4 about 32 GiB to download,
-GLM about 93 GiB plus a 75 GiB pack, Qwen3.8 needs about 330 GiB free while it converts (the n-gram table is 102 GB).
-GLM uses the public EXL3 release repacked as `glm205`; the faster custom `glm2rl2` pack is not published.
+Each step skips what is already done and is safe to run again. It refuses to build or download next to a running engine
+and refuses to download without enough free disk. When it finishes it prints the dashboard (`:8080`) and API (`:8081`)
+addresses. Disk needed: Qwen4 50 GiB, GLM 190 GiB, Qwen3.8 330 GiB while converting. GLM uses the public EXL3 release
+repacked as `glm205`; the faster custom `glm2rl2` pack is not published.
 
 ## Requirements
 

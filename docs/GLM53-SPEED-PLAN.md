@@ -8,8 +8,8 @@ already on the machine (owner: "two USBs ready, one plugged in").
 
 **Status 2026-11-17 (tagged, MAXPERF T10 minimum): the §0/§2 "terminal 9–12" framing is WITHDRAWN** — the 9–12
 band was a constant measured at M1 (20:54, pool-starved) declared a law; 4.9× past by 23:41 the same night
-(18.33 bench / 15.49 served, HANDOFF-MAXPERF §2) and at 19.9 easy / 16.8–12.2 hard after the 2026-11-17 commits.
-Current state + work order: `docs/HANDOFF-GLM53-2026-11-17.md` and `docs/GLM53-FLASH-PORT-PLAN.md`. The ladder
+(18.33 bench / 15.49 served, an internal hand-off note) and at 19.9 easy / 16.8–12.2 hard after the 2026-11-17 commits.
+Current state + work order: an internal hand-off note (not published) and `docs/GLM53-FLASH-PORT-PLAN.md`. The ladder
 below stands where uncontradicted.
 
 ## 0. The geometry statement first (owner correction, 2026-11-16)

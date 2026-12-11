@@ -68,7 +68,7 @@ struct StreamerConfig {
     // that would finish it first, (bytes in flight + this read) / bandwidth. Bandwidths are additive across devices on this
     // console (R6: SN810 6,574 + USB 10 Gbps 881 MB/s concurrently = the sum of each alone), and decode waits on bytes,
     // not on latency (R56). A mirror must have the primary's size; contents are the operator's responsibility
-    // (scripts/ps5-mirror-pack.sh copies and compares).
+    // (a mirror-pack helper copies and compares).
     struct Mirror { std::string path; double mbps; };
     std::vector<Mirror> mirrors;
     double primary_mbps = 6400;       // SN810 at slot-size reads, qd >= 4 (R76)

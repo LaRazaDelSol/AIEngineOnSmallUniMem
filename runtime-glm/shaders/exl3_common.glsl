@@ -215,7 +215,7 @@ int bfe_off(uint o) {
 #endif
 }
 #if defined(PK2R) || defined(PK2RL)
-// 2026-11-18 F2 (docs/HANDOFF-GLM53-2026-11-18.md): pk2r codebook, K = 2 bits/weight, V = 2 weights per 16-bit window
+// 2026-11-18 F2 (an internal hand-off note (not published)): pk2r codebook, K = 2 bits/weight, V = 2 weights per 16-bit window
 // (trellis step = 4 bits). Lane t's 4 windows are the K=2 mul1 windows of positions 8t+1, +3, +5, +7 (same words, same
 // funnel x1): window i at shift 4 (3 - i) yields weights 2i, 2i+1:
 //   x = w * PK_A (v_mul_u32_u24), y = rot(x, 8) (v_alignbit), value pair = halves((x & M) | C) + halves((y & M) | C)

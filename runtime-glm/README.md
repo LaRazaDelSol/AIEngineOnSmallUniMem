@@ -1,7 +1,7 @@
 # runtime-glm — GLM-5.3-Flash engine on the Qwen flash engine
 
 Fork of `runtime/` (Qwen3.8-Flash-Next, 53–58 tok/s served) specialized for GLM-5.3-Flash, per the owner
-directive 2026-11-17 (`docs/HANDOFF-GLM53-2026-11-17.md` §3): start from `flash_engine.hpp`, merge in
+directive 2026-11-17 (an internal hand-off note (not published) §3): start from `flash_engine.hpp`, merge in
 everything, fit GLM in, then iterate on the SSD- and GPU-latency walls. Port plan:
 `docs/GLM53-FLASH-PORT-PLAN.md`. Model shape: `docs/GLM53-FLASH-ENGINE-SPEC.md`.
 

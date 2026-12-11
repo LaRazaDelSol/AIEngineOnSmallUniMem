@@ -8,7 +8,7 @@ sources + this repo's measured constants) or **measured** (this console, or a pu
 
 > **Status 2026-11-17 (tagged, not rewritten):** this doc is the 11-16 research record (paper rows). Where it
 > says "no path" / terminal / "~23 paper," it is superseded by measurement: GLM is 18.3–19.9 bench / 12–16.8
-> served on this console and climbing (HANDOFF-GLM53-2026-11-17 §2), and the current work order is the owner
+> served on this console and climbing (an internal hand-off note), and the current work order is the owner
 > directive — fork the Qwen flash engine, fit GLM in, iterate on SSD + GPU latency
 > (`docs/GLM53-FLASH-PORT-PLAN.md`). Re-read §0, §4.1–4.3, §6.3, §8 before relying on any number here.
 

@@ -201,7 +201,7 @@ default; MAXPERF §4-T8 chip peaks; S14/S24/S33/S37 repo registers (QFN analogs:
 split-reads null, wavefront dead 118 MB, S30 indexer 35→14 ms @194k); [15:3x] eb measurement.
 [4] commits 0b238d8 (16-cand starvation 5.16 vs 10.5), 4b04a5d (negative-score select), 1a59833
 (budget-sym, disp/disp_add, tier-class fix), 81b32fe + 271e3db (windows 1–2, §8 lever tables),
-97ca7ab (served checks: thinking-off, splice 61/76, 14.1–14.8), HANDOFF-GLM53-2026-11-17 (3.3 GB/s
+97ca7ab (served checks: thinking-off, splice 61/76, 14.1–14.8), an internal hand-off note (3.3 GB/s
 latency-bound; 16.8 = 0.6 sledgehammer).
 [5] MoE-Infinity, arXiv 2401.14361 (activation-trace sparsity-aware expert cache; 3.1–16.7×/token
 on personal machines).

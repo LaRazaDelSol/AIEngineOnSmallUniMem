@@ -54,6 +54,22 @@ Two more forks of the same engine core, built after the Qwen work:
 
 `scripts/console/model_switch.sh` switches between the engines; GLM boot and restart scripts are alongside it. Some design documents cite internal hand-off notes that are not part of this repository.
 
+## Quick start (Qwen4, Qwen3.8 or GLM)
+
+After the one-time kernel and boot setup in [Setup](#setup) step 1 (Linux on the console, boot parameters, soft reboot),
+one script does the rest, on the console, from a checkout at `~/ps5lm/src`:
+
+```bash
+bash scripts/setup.sh doctor          # checks kernel, boot parameters, tools, disk; tells you exactly what is missing
+bash scripts/setup.sh all qwen4       # build, download, pack, serve   (or: qwen38, glm)
+```
+
+It skips whatever is already done, refuses to build or download next to a running engine, refuses to download
+without disk headroom, and ends with the dashboard (`:8080`) and API (`:8081`) addresses. Switch models later with
+`bash scripts/console/model_switch.sh status` or the dashboard's model cards. Sizes: Qwen4 about 32 GiB to download,
+GLM about 93 GiB plus a 75 GiB pack, Qwen3.8 needs about 330 GiB free while it converts (the n-gram table is 102 GB).
+GLM uses the public EXL3 release repacked as `glm205`; the faster custom `glm2rl2` pack is not published.
+
 ## Requirements
 
 This project does not include or explain a PS5 jailbreak. You need a console that already boots Linux.

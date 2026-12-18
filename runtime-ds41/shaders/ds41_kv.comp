@@ -1,0 +1,120 @@
+#version 460
+// ds41_kv.comp -- RoPE, activation quantisation, KV packing and the window-ring commit (reference ds41_attn.cuh).
+// mode 0 ROPE   grid(n_head, rows): last n_rot dims, adjacent pairs, pos = pos_base + row*pos_mul, freq table (YaRN baked),
+//                                   result rounded to bf16; inverse flips the sine.
+// mode 1 ACTQ   one thread per block: kind 0 fp8 (s = 2^ceil(log2(max(amax,1e-4)/448))), kind 1 fp4 e8m0
+//                                   (s = 2^ceil(log2(max(amax,6*2^-126)/6))); x = bf16(q * s) in place.
+// mode 2 PACK   one thread per block into cache row (g_base + r): kind 0 CKV (16-blocks, e4m3 scale, 288 B/row),
+//                                   kind 1 IDXK (32-blocks, e8m0 scale, 72 B/row).
+// mode 3 COMMIT grid(rows): win[(pos_base + i) % window] = win[window + i]  (after the attention read the history)
+// mode 4 SNAP   grid(n):    inverse=0: snap[g_base+i] = win[(pos_base+g_base+i)%window]; inverse=1: restore
+// mode 5 LSHIFT grid(1):    linear window shift-push: append rows from win[window..window+rows) to win[0..pos_base) capped at window
+#extension GL_GOOGLE_include_directive : require
+#include "ds41_common.glsl"
+layout(local_size_x = 64) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t a, b;
+    uint64_t freq;     // f32 [n_rot/2] RoPE frequencies (host-computed with the reference's powf/YaRN expression)
+    uint mode, rows, dim, n_head;
+    uint n_rot, kind, inverse, pos_base;
+    uint pos_mul, g_base, window, pad;
+} pc;
+
+// Cody-Waite 2*pi split (no fp64 on this device): k*P1 and k*P2 are exact for k < 2^15 (|angle| < ~200k rad).
+const float P1 = 6.28125, P2 = 0.001934051513671875, P3 = 1.255665893e-06;
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    if (pc.mode == 0u) {
+        const uint h = gl_WorkGroupID.x, r = gl_WorkGroupID.y, i = tid;
+        if (i >= pc.n_rot / 2u) return;
+        F32 X = F32(pc.a + (uint64_t(r) * pc.n_head + h) * uint64_t(pc.dim) * 4ul);
+        const uint o = pc.dim - pc.n_rot + 2u * i;
+        const float ang = float(pc.pos_base + r * pc.pos_mul) * F32(pc.freq).v[i];
+        const float k = round(ang * 0.15915494309189535);
+        precise float red = ang - k * P1;
+        red = red - k * P2;
+        red = red - k * P3;                          // ~exact range reduction of the f32 angle
+        const float c = cos(red);
+        float s = sin(red);
+        if (pc.inverse != 0u) s = -s;
+        const float x0 = X.v[o], x1 = X.v[o + 1u];
+        X.v[o] = bf16r(x0 * c - x1 * s);
+        X.v[o + 1u] = bf16r(x0 * s + x1 * c);
+        return;
+    }
+    if (pc.mode == 3u) {
+        const uint i = gl_WorkGroupID.x;
+        F32 S = F32(pc.a + uint64_t(pc.window + pc.g_base + i) * pc.dim * 4ul);   // g_base: first committed stage row
+        F32 D = F32(pc.a + uint64_t((pc.pos_base + i) % pc.window) * pc.dim * 4ul);
+        for (uint d = tid; d < pc.dim; d += 64u) D.v[d] = S.v[d];
+        return;
+    }
+    if (pc.mode == 4u) {
+        const uint i = pc.g_base + gl_WorkGroupID.x;
+        F32 W = F32(pc.a + uint64_t((pc.pos_base + i) % pc.window) * pc.dim * 4ul);
+        F32 S = F32(pc.b + uint64_t(i) * pc.dim * 4ul);
+        if (pc.inverse == 0u) { for (uint d = tid; d < pc.dim; d += 64u) S.v[d] = W.v[d]; }
+        else                  { for (uint d = tid; d < pc.dim; d += 64u) W.v[d] = S.v[d]; }
+        return;
+    }
+    if (pc.mode == 5u) {
+        const uint cur_n = pc.pos_base, add_n = pc.rows, W = pc.window;
+        if (add_n >= W) {
+            const uint off = add_n - W;
+            for (uint j = 0u; j < W; ++j) {
+                F32 S = F32(pc.a + uint64_t(W + off + j) * pc.dim * 4ul);
+                F32 D = F32(pc.a + uint64_t(j) * pc.dim * 4ul);
+                for (uint d = tid; d < pc.dim; d += 64u) D.v[d] = S.v[d];
+            }
+        } else {
+            const uint tot = cur_n + add_n;
+            const uint drop = tot > W ? (tot - W) : 0u;
+            const uint keep = cur_n > drop ? (cur_n - drop) : 0u;
+            if (drop > 0u) {
+                for (uint j = 0u; j < keep; ++j) {
+                    F32 S = F32(pc.a + uint64_t(j + drop) * pc.dim * 4ul);
+                    F32 D = F32(pc.a + uint64_t(j) * pc.dim * 4ul);
+                    for (uint d = tid; d < pc.dim; d += 64u) D.v[d] = S.v[d];
+                }
+            }
+            for (uint j = 0u; j < add_n; ++j) {
+                F32 S = F32(pc.a + uint64_t(W + j) * pc.dim * 4ul);
+                F32 D = F32(pc.a + uint64_t(keep + j) * pc.dim * 4ul);
+                for (uint d = tid; d < pc.dim; d += 64u) D.v[d] = S.v[d];
+            }
+        }
+        return;
+    }
+    const uint blk = (pc.mode == 2u && pc.kind == 0u) ? 16u : 32u;
+    const uint nbr = pc.dim / blk;
+    const uint gid = gl_WorkGroupID.x * 64u + tid;
+    if (gid >= pc.rows * nbr) return;
+    const uint r = gid / nbr, b = gid % nbr;
+    F32 X = F32(pc.a + (uint64_t(r) * pc.dim + uint64_t(b) * blk) * 4ul);
+    float amax = 0.0;
+    for (uint j = 0u; j < blk; ++j) amax = max(amax, abs(X.v[j]));
+    if (pc.mode == 1u) {
+        float s;
+        if (pc.kind == 0u) s = pow2_ceil_log2(max(amax, 1e-4) / 448.0);
+        else s = pow2_ceil_log2(max(amax, 6.0 * ldexp(1.0, -126)) / 6.0);
+        for (uint j = 0u; j < blk; ++j) {
+            float q = X.v[j] / s;
+            if (pc.kind == 0u) q = e4m3_round(clamp(q, -448.0, 448.0));
+            else q = e2m1_round(clamp(q, -6.0, 6.0));
+            X.v[j] = bf16r(q * s);
+        }
+        return;
+    }
+    // PACK
+    const uint row_bytes = pc.kind == 0u ? 288u : 72u, nib_bytes = pc.kind == 0u ? 256u : 64u;
+    U8 R = U8(pc.b + uint64_t(pc.g_base + r) * row_bytes);
+    float s;
+    if (pc.kind == 0u) { s = e4m3_round(max(amax, 6.0 * ldexp(1.0, -9)) / 6.0); R.v[nib_bytes + b] = uint8_t(e4m3_f32_to_byte(s)); }
+    else { s = pow2_ceil_log2(max(amax, 6.0 * ldexp(1.0, -126)) / 6.0); R.v[nib_bytes + b] = uint8_t(e8m0_f32_to_byte(s)); }
+    for (uint j = 0u; j < blk; j += 2u) {
+        const uint n0 = fp4_f32_to_nibble(X.v[j] / s), n1 = fp4_f32_to_nibble(X.v[j + 1u] / s);
+        R.v[(b * blk + j) >> 1] = uint8_t(n0 | (n1 << 4));
+    }
+}

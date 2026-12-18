@@ -1,0 +1,33 @@
+#version 460
+// ds41_moe.comp -- MoE glue (reference ds41_router.cuh swiglu, ds41_vq_decode.cuh v41_vq_tail_kernel).
+// mode 0 SWIGLU grid(n/256): h = bf16(silu(min(g,L)) * clamp(u,-L,L))   (g, u already on the bf16 grid)
+// mode 1 TAIL   grid(E/256, T): y[t][o] = bf16(sum_k w[t][k] * part[t][k][o] + so[t][o])   (same k order as the reference)
+// mode 2 TAIL16 as mode 1 with bf16 (u16) parts
+#extension GL_GOOGLE_include_directive : require
+#include "ds41_common.glsl"
+layout(local_size_x = 256) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t a, b, c, d;
+    uint mode, n, K, E;
+    float lim;
+} pc;
+
+void main() {
+    if (pc.mode == 0u) {
+        const uint i = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+        if (i >= pc.n) return;
+        float g = F32(pc.b).v[i], u = F32(pc.c).v[i];
+        if (pc.lim > 0.0) { g = min(g, pc.lim); u = clamp(u, -pc.lim, pc.lim); }
+        F32(pc.a).v[i] = bf16r((g / (1.0 + exp(-g))) * u);
+        return;
+    }
+    const uint t = gl_WorkGroupID.y, o = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    if (o >= pc.E) return;
+    F32 PART = F32(pc.b); F32 W = F32(pc.c); F32 SO = F32(pc.d);
+    U16 P16 = U16(pc.b);   // mode 2: the wide prefill's bf16 parts
+    float acc = 0.0;
+    for (uint k = 0u; k < pc.K; ++k)
+        acc += W.v[t * pc.K + k] * (pc.mode == 2u ? bf16_to_f32(uint(P16.v[(t * pc.K + k) * pc.E + o])) : PART.v[(t * pc.K + k) * pc.E + o]);
+    F32(pc.a).v[t * pc.E + o] = bf16r(acc + SO.v[t * pc.E + o]);
+}

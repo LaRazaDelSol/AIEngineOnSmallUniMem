@@ -38,3 +38,18 @@ scripts/console.env
 model/
 ps5lm_s15/
 traces/
+
+# Rust build outputs and archives
+target/
+*.rlib
+*.rmeta
+*.tgz
+
+# Local-only dashboard/switcher overrides (never commit)
+personal/
+**/personal/
+models.local.json
+**/models.local.json
+ui_overlay.local.json
+proxies.local.json
+model_switch.local.sh

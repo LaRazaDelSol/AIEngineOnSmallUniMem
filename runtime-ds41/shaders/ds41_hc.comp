@@ -1,0 +1,138 @@
+#version 460
+// ds41_hc.comp -- mHC (n_hc = 4) for DS4.1, ported from the reference ds41_hc.cuh.
+// mode 0 MIX   grid(24, T): mix[t][r] = (W[r] . hc[t]) * rsqrt(mean(hc[t]^2) + rms_eps)          (hc_mix)
+// mode 1 FUSED grid(1, T):  pre/post/comb from mix (sigmoid, 20-iter Sinkhorn), then
+//                           x = bf16(sum_k pre_in[k] hc[k]), xn = bf16(w * x * rsqrt(mean(x^2)+eps))  (hc_fused)
+// mode 2 POST  grid(E/256, T): out[k][d] = bf16(post[k] y[d] + sum_j comb[j][k] res[j][d])          (hc_post)
+// mode 3 PRE   grid(E/256, T): x[d] = bf16(sum_k pre[k] hc[k][d])                                   (head hc_pre)
+// mode 4 EXPAND grid(E/256, T): hc[k][d] = x[d]
+// mode 5 MEAN   grid(E/256, T): mainh[(pos0+t)%ring][slot][d] = bf16(0.25 * sum_k hc[t][k][d])  (iters=pos0, pad=(slot<<16)|ring)
+#extension GL_GOOGLE_include_directive : require
+#include "ds41_common.glsl"
+layout(local_size_x = 256) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t p[11];
+    uint mode, E, iters, pad;
+    float rms_eps, hc_eps;
+} pc;
+
+shared float red[3][4];
+shared float cm[16];
+shared float s_inv;
+
+// Block-wide sum of up to 3 values (4 waves of 64).
+void block_sum3(inout float a, inout float b, inout float c) {
+    a = subgroupAdd(a); b = subgroupAdd(b); c = subgroupAdd(c);
+    if (gl_SubgroupInvocationID == 0u) { red[0][gl_SubgroupID] = a; red[1][gl_SubgroupID] = b; red[2][gl_SubgroupID] = c; }
+    barrier();
+    a = 0.0; b = 0.0; c = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) { a += red[0][i]; b += red[1][i]; c += red[2][i]; }
+    barrier();
+}
+
+void main() {
+    const uint t = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x, E = pc.E;
+    if (pc.mode == 0u) {
+        const uint r = gl_WorkGroupID.x, dim = 4u * E;
+        F32 HC = F32(pc.p[1] + uint64_t(t) * dim * 4ul);
+        F32 W = F32(pc.p[2] + uint64_t(r) * dim * 4ul);
+        float ss = 0.0, dt = 0.0, z = 0.0;
+        for (uint i = tid; i < dim; i += 256u) { const float v = HC.v[i]; ss += v * v; dt += W.v[i] * v; }
+        block_sum3(ss, dt, z);
+        if (tid == 0u) F32(pc.p[0]).v[t * 24u + r] = dt * inversesqrt(ss / float(dim) + pc.rms_eps);
+        return;
+    }
+    if (pc.mode == 1u) {
+        F32 PRE = F32(pc.p[0]); F32 POST = F32(pc.p[1]); F32 COMB = F32(pc.p[2]);
+        F32 X = F32(pc.p[3] + uint64_t(t) * E * 4ul); F32 XN = F32(pc.p[4] + uint64_t(t) * E * 4ul);
+        F32 MIX = F32(pc.p[5] + uint64_t(t) * 24ul * 4ul);
+        F32 HC = F32(pc.p[6] + uint64_t(t) * 4ul * E * 4ul);
+        F32 PIN = F32(pc.p[7] + uint64_t(t) * 16ul);
+        F32 SC = F32(pc.p[8]); F32 BS = F32(pc.p[9]); F32 NW = F32(pc.p[10]);
+        if (tid == 0u) {
+            for (uint k = 0u; k < 4u; ++k) {
+                PRE.v[t * 4u + k] = 1.0 / (1.0 + exp(-(MIX.v[k] * SC.v[0] + BS.v[k]))) + pc.hc_eps;
+                POST.v[t * 4u + k] = 2.0 / (1.0 + exp(-(MIX.v[4u + k] * SC.v[1] + BS.v[4u + k])));
+            }
+            float c[16];
+            for (uint i = 0u; i < 16u; ++i) c[i] = MIX.v[8u + i] * SC.v[2] + BS.v[8u + i];
+            for (uint j = 0u; j < 4u; ++j) {               // row softmax + eps
+                float mx = NEG_BIG;
+                for (uint k = 0u; k < 4u; ++k) mx = max(mx, c[j * 4u + k]);
+                float s = 0.0;
+                for (uint k = 0u; k < 4u; ++k) s += exp(c[j * 4u + k] - mx);
+                float nv[4];
+                for (uint k = 0u; k < 4u; ++k) nv[k] = exp(c[j * 4u + k] - mx) / s + pc.hc_eps;
+                for (uint k = 0u; k < 4u; ++k) c[j * 4u + k] = nv[k];
+            }
+            for (uint k = 0u; k < 4u; ++k) {               // column normalisation
+                float s = 0.0;
+                for (uint j = 0u; j < 4u; ++j) s += c[j * 4u + k];
+                for (uint j = 0u; j < 4u; ++j) c[j * 4u + k] = c[j * 4u + k] / (s + pc.hc_eps);
+            }
+            for (uint it = 1u; it < pc.iters; ++it) {
+                for (uint j = 0u; j < 4u; ++j) {
+                    float s = 0.0;
+                    for (uint k = 0u; k < 4u; ++k) s += c[j * 4u + k];
+                    for (uint k = 0u; k < 4u; ++k) c[j * 4u + k] = c[j * 4u + k] / (s + pc.hc_eps);
+                }
+                for (uint k = 0u; k < 4u; ++k) {
+                    float s = 0.0;
+                    for (uint j = 0u; j < 4u; ++j) s += c[j * 4u + k];
+                    for (uint j = 0u; j < 4u; ++j) c[j * 4u + k] = c[j * 4u + k] / (s + pc.hc_eps);
+                }
+            }
+            for (uint i = 0u; i < 16u; ++i) COMB.v[t * 16u + i] = c[i];
+        }
+        // hc_pre with the incoming pre (pre_in = the previous half's), then the RMS norm.
+        const float p0 = PIN.v[0], p1 = PIN.v[1], p2 = PIN.v[2], p3 = PIN.v[3];
+        float ss = 0.0, z0 = 0.0, z1 = 0.0;
+        for (uint d = tid; d < E; d += 256u) {
+            float v = 0.0;
+            v += p0 * HC.v[d]; v += p1 * HC.v[E + d]; v += p2 * HC.v[2u * E + d]; v += p3 * HC.v[3u * E + d];
+            v = bf16r(v);
+            X.v[d] = v;
+            ss += v * v;
+        }
+        block_sum3(ss, z0, z1);
+        const float inv = inversesqrt(ss / float(E) + pc.rms_eps);
+        for (uint d = tid; d < E; d += 256u) XN.v[d] = bf16r(NW.v[d] * (X.v[d] * inv));
+        return;
+    }
+    const uint d = gl_WorkGroupID.x * 256u + tid;
+    if (d >= E) return;
+    if (pc.mode == 2u) {
+        F32 OUT = F32(pc.p[0] + uint64_t(t) * 4ul * E * 4ul);
+        F32 Yv = F32(pc.p[1] + uint64_t(t) * E * 4ul);
+        F32 RES = F32(pc.p[2] + uint64_t(t) * 4ul * E * 4ul);
+        F32 POST = F32(pc.p[3] + uint64_t(t) * 16ul);
+        F32 COMB = F32(pc.p[4] + uint64_t(t) * 64ul);
+        const float yv = Yv.v[d];
+        float rv[4];   // read every lane first: OUT may alias RES (the wide prefill updates hc in place)
+        for (uint j = 0u; j < 4u; ++j) rv[j] = RES.v[j * E + d];
+        for (uint k = 0u; k < 4u; ++k) {
+            float s = POST.v[k] * yv;
+            for (uint j = 0u; j < 4u; ++j) s += COMB.v[j * 4u + k] * rv[j];
+            OUT.v[k * E + d] = bf16r(s);
+        }
+    } else if (pc.mode == 3u) {
+        F32 Xo = F32(pc.p[0] + uint64_t(t) * E * 4ul);
+        F32 HC = F32(pc.p[1] + uint64_t(t) * 4ul * E * 4ul);
+        F32 PRE = F32(pc.p[2] + uint64_t(t) * 16ul);
+        float s = 0.0;
+        for (uint c = 0u; c < 4u; ++c) s += PRE.v[c] * HC.v[c * E + d];
+        Xo.v[d] = bf16r(s);
+    } else if (pc.mode == 4u) {
+        F32 HC = F32(pc.p[0] + uint64_t(t) * 4ul * E * 4ul);
+        F32 Xi = F32(pc.p[1] + uint64_t(t) * E * 4ul);
+        const float v = Xi.v[d];
+        for (uint k = 0u; k < 4u; ++k) HC.v[k * E + d] = v;
+    } else if (pc.mode == 5u) {
+        const uint ring = pc.pad & 0xFFFFu, slot = pc.pad >> 16;
+        const uint cell = (pc.iters + t) % ring;
+        F32 DST = F32(pc.p[0] + (uint64_t(cell) * 3ul + uint64_t(slot)) * uint64_t(E) * 4ul);
+        F32 HC = F32(pc.p[1] + uint64_t(t) * 4ul * E * 4ul);
+        DST.v[d] = bf16r(0.25 * (HC.v[d] + HC.v[E + d] + HC.v[2u * E + d] + HC.v[3u * E + d]));
+    }
+}

@@ -74,7 +74,7 @@ Geom tile_geom(uint t) {
     g.s0 = uint(((b2 - 1) >> 5) + 1) * 32u - uint(b2);
     g.ia1 = g.ia0; g.ib1 = g.ib0; g.s1 = g.s0;                        // one 64-bit window covers all 8
 #elif (KH % 2) == 0 && KH != 6
-    // S36 integer K = KH/2 in {2, 4, 6} (trunk K=6, experts K=2, main_proj K=4): window of position p ends at
+    // S36 integer K = KH/2 in {2, 4, 6} (DS trunk K=6, DSpark experts K=2, main_proj K=4): window of position p ends at
     // stream bit K(p+1) (+256K, the tile size). Lane t's 8 windows lie in the 3 words from (8Kt + K + 256K - 16)>>5
     // (mod TW); in-word phase r = that & 31; window j sits at shift 80 - Kj - r of the 96-bit word triple.
     const uint KI_ = uint(KH) / 2u;

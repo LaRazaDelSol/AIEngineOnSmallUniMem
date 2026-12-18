@@ -1,0 +1,96 @@
+#version 460
+// ds41_attn.comp -- DS4.1 sparse attention (reference ds41_attn.cuh v41_sparse_attn_kernel), one wave64 per (head, token).
+// Keys = the causal window [p+1-W, p] (f32 rows: ring cell a%W, this block's rows at W + a - pos0) followed by the
+// indexer's top-k compressed rows (CKV pack: FP4 + e4m3 scale per 16 dims, decoded to bf16). Values = keys (MLA).
+// Online softmax in tiles of 8 keys exactly as the reference: p is rounded to bf16 before the value multiply, the
+// running sum uses the unrounded p, and the sink enters the denominator only. Output rounded to bf16.
+#extension GL_GOOGLE_include_directive : require
+#include "ds41_common.glsl"
+layout(local_size_x = 64) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t q;      // f32 [T][n_head][512]
+    uint64_t win;    // f32 [W + T][512]
+    uint64_t ckv;    // u8 [ng][288] (0 = window only)
+    uint64_t idx;    // i32 [T][topk]
+    uint64_t sink;   // f32 [n_head]
+    uint64_t o;      // f32 [T][n_head][512]
+    uint pos0, window, ng, topk;
+    uint n_head, win_lo, full_blk, pad2;   // win_lo: first ring position ever written; full_blk > 0: linear hist [0..pos0) + full block [window..window+full_blk)
+    float scale;
+} pc;
+
+void main() {
+    const uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.y, lane = gl_LocalInvocationID.x;
+    const uint HD = 512u, d0 = lane * 8u;
+    F32 Q = F32(pc.q + (uint64_t(t) * pc.n_head + h) * HD * 4ul);
+    float qa[8], acc[8];
+    for (uint e = 0u; e < 8u; ++e) { qa[e] = Q.v[d0 + e]; acc[e] = 0.0; }
+    float mx = NEG_BIG, sum = 0.0;
+    const bool fb = pc.full_blk != 0u;
+    const uint p = pc.pos0 + t;
+    const uint lo = fb ? 0u : max((p + 1u > pc.window) ? p + 1u - pc.window : 0u, pc.win_lo);
+    const uint nwin = fb ? (pc.pos0 + pc.full_blk) : (p - lo + 1u);
+    const uint ntop = (pc.ckv != 0ul) ? pc.topk : 0u;
+    const uint nkeys = nwin + ntop;
+    I32 IDX = I32(pc.idx + uint64_t(t) * pc.topk * 4ul);
+    for (uint base = 0u; base < nkeys; base += 8u) {
+        const uint nt = min(8u, nkeys - base);
+        float ks[8][8];
+        float s[8];
+        float tm = NEG_BIG;
+        for (uint j = 0u; j < 8u; ++j) {
+            s[j] = NEG_BIG;
+            for (uint e = 0u; e < 8u; ++e) ks[j][e] = 0.0;
+            if (j >= nt) continue;
+            const uint kk = base + j;
+            bool ok = false;
+            if (kk < nwin) {
+                uint row;
+                if (fb) {
+                    row = (kk < pc.pos0) ? kk : (pc.window + (kk - pc.pos0));
+                } else {
+                    const uint a = lo + kk;
+                    row = (a >= pc.pos0) ? pc.window + (a - pc.pos0) : (a % pc.window);
+                }
+                F32 K = F32(pc.win + uint64_t(row) * HD * 4ul);
+                for (uint e = 0u; e < 8u; ++e) ks[j][e] = K.v[d0 + e];
+                ok = true;
+            } else {
+                const int g = IDX.v[kk - nwin];
+                if (g >= 0 && uint(g) < pc.ng) {
+                    U8 R = U8(pc.ckv + uint64_t(g) * 288ul);
+                    const float sc = e4m3_to_f32(uint(R.v[256u + (d0 >> 4)]));
+                    for (uint e = 0u; e < 8u; e += 2u) {
+                        const uint by = uint(R.v[(d0 + e) >> 1]);
+                        ks[j][e] = bf16r(fp4_nibble_to_f32(by & 0xFu) * sc);
+                        ks[j][e + 1u] = bf16r(fp4_nibble_to_f32(by >> 4) * sc);
+                    }
+                    ok = true;
+                }
+            }
+            float dd = 0.0;
+            for (uint e = 0u; e < 8u; ++e) dd += qa[e] * ks[j][e];
+            dd = subgroupAdd(dd);
+            s[j] = ok ? dd * pc.scale : NEG_BIG;
+            tm = max(tm, s[j]);
+        }
+        const float nm = max(mx, tm);
+        const float rs = exp(mx - nm);
+        float add[8];
+        for (uint e = 0u; e < 8u; ++e) add[e] = 0.0;
+        float ps = 0.0;
+        for (uint j = 0u; j < nt; ++j) {
+            const float pv = exp(s[j] - nm);
+            ps += pv;
+            const float pb = bf16r(pv);
+            for (uint e = 0u; e < 8u; ++e) add[e] += pb * ks[j][e];
+        }
+        sum = sum * rs + ps;
+        for (uint e = 0u; e < 8u; ++e) acc[e] = acc[e] * rs + add[e];
+        mx = nm;
+    }
+    const float den = sum + exp(F32(pc.sink).v[h] - mx);
+    F32 O = F32(pc.o + (uint64_t(t) * pc.n_head + h) * HD * 4ul);
+    for (uint e = 0u; e < 8u; ++e) O.v[d0 + e] = bf16r(acc[e] / den);
+}

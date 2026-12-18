@@ -1,0 +1,157 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+/* ds41_router.comp -- BDA-only DeepSeek-V4.1-Flash-1214 MoE Router on PS5 GFX1013 (wave64).
+ *
+ * Computes router logits from x_norm [nb, H] (f32) and ffn_gate_inp.weight [n_exp, H] (bf16),
+ * applies sqrtsoftplus scoring + e_score_correction_bias + optional PS5 resident route_bias,
+ * selects top_k (6 backbone / 3 DSpark), and normalizes weights by routed_scaling_factor (1.5).
+ *
+ * Dispatch: (1, nb, 1), local_size_x = 256 (4 wave64 subgroups).
+ */
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, scalar) readonly buffer BufF32R { float    v[]; };
+layout(buffer_reference, scalar) readonly buffer BufU16R { uint16_t v[]; };
+layout(buffer_reference, scalar) readonly buffer BufU32R { uint     v[]; };
+layout(buffer_reference, scalar) buffer          BufU32W { uint     v[]; };
+layout(buffer_reference, scalar) buffer          BufF32W { float    v[]; };
+
+layout(push_constant) uniform PC {
+    uint64_t x_ptr;        // [nb, H] f32
+    uint64_t w_ptr;        // [n_exp, H] bf16 (ffn_gate_inp.weight)
+    uint64_t bias_ptr;     // [n_exp] f32 (exp_probs_b.bias, 0 = none)
+    uint64_t res_bits_ptr; // [ceil(n_exp/32)] u32 resident bitset (0 = none)
+    uint64_t out_ids_ptr;  // [nb, topk] u32
+    uint64_t out_wts_ptr;  // [nb, topk] f32
+    uint     n_exp;        // 384 (backbone) or 128 (DSpark), <= 512
+    uint     H;            // 5120
+    uint     topk;         // 6 (backbone) or 3 (DSpark), <= 16
+    uint     nb;           // batch size (1..6)
+    float    route_bias;   // PS5 GDDR6 cache-affinity bias
+    float    scale;        // routed_scaling_factor = 1.5
+} pc;
+
+shared float s_score[512];
+shared float s_sel[512];
+shared float s_best_val[4];
+shared uint  s_best_idx[4];
+
+float bf16_to_f32(uint16_t h) {
+    return uintBitsToFloat(uint(h) << 16u);
+}
+
+float sqrt_softplus(float x) {
+    // torch softplus (threshold 20); log1p via the u = 1 + e correction (plain log(1+e) loses ~1e-3 at x = -10)
+    float sp;
+    if (x > 20.0) {
+        sp = x;
+    } else {
+        const float e = exp(x);
+        const float u = 1.0 + e;
+        sp = (u == 1.0) ? e : log(u) * (e / (u - 1.0));
+    }
+    return sqrt(max(sp, 0.0));
+}
+
+void main() {
+    const uint tok = gl_WorkGroupID.y;
+    if (tok >= pc.nb) return;
+
+    const uint tid  = gl_LocalInvocationID.x;
+    const uint wave = tid >> 6u; // 0..3 (wave64)
+    const uint lane = tid & 63u; // 0..63
+
+    BufF32R X      = BufF32R(pc.x_ptr);
+    BufU16R W      = BufU16R(pc.w_ptr);
+    BufF32R Bias   = BufF32R(pc.bias_ptr);
+    BufU32R Res    = BufU32R(pc.res_bits_ptr);
+    BufU32W OutIdx = BufU32W(pc.out_ids_ptr);
+    BufF32W OutWt  = BufF32W(pc.out_wts_ptr);
+
+    const uint x_base = tok * pc.H;
+
+    // 1. Compute router logits (4 experts in parallel, 1 wave64 per expert) + sqrtsoftplus + bias
+    // w_ptr == 0: x_ptr holds precomputed logits [nb, n_exp] (wide prefill: one GEMM for the whole tile)
+    for (uint e = wave; e < pc.n_exp; e += 4u) {
+        float logit;
+        if (pc.w_ptr != 0ul) {
+            float dot = 0.0;
+            uint w_base = e * pc.H;
+            for (uint k = lane; k < pc.H; k += 64u) {
+                dot = fma(X.v[x_base + k], bf16_to_f32(W.v[w_base + k]), dot);
+            }
+            logit = subgroupAdd(dot);
+        } else {
+            logit = X.v[tok * pc.n_exp + e];
+        }
+        if (lane == 0u) {
+            float sc = sqrt_softplus(logit);
+            float b  = (pc.bias_ptr != 0ul) ? Bias.v[e] : 0.0;
+            float sel = sc + b;
+            if (pc.res_bits_ptr != 0ul && pc.route_bias != 0.0) {
+                uint bit = (Res.v[e >> 5u] >> (e & 31u)) & 1u;
+                if (bit != 0u) sel += pc.route_bias;
+            }
+            s_score[e] = sc;
+            s_sel[e]   = sel;
+        }
+    }
+    barrier();
+
+    // 2. Iterative parallel argmax for topk (K=6 or K=3)
+    const uint out_base = tok * pc.topk;
+    float sum_sc = 0.0;
+
+    for (uint k = 0u; k < pc.topk; ++k) {
+        float local_max = -3.402823466e+38;
+        uint  local_idx = 0xFFFFFFFFu;
+        for (uint e = tid; e < pc.n_exp; e += 256u) {
+            float v = s_sel[e];
+            if (v > local_max || (v == local_max && e < local_idx)) {
+                local_max = v;
+                local_idx = e;
+            }
+        }
+        float wmax = subgroupMax(local_max);
+        uint  cand = (local_max == wmax) ? local_idx : 0xFFFFFFFFu;
+        uint  widx = subgroupMin(cand);
+        if (lane == 0u) {
+            s_best_val[wave] = wmax;
+            s_best_idx[wave] = widx;
+        }
+        barrier();
+
+        if (tid == 0u) {
+            float gmax = -3.402823466e+38;
+            uint  gidx = 0u;
+            for (uint w = 0u; w < 4u; ++w) {
+                float v   = s_best_val[w];
+                uint  idx = s_best_idx[w];
+                if (v > gmax || (v == gmax && idx < gidx)) {
+                    gmax = v;
+                    gidx = idx;
+                }
+            }
+            OutIdx.v[out_base + k] = gidx;
+            float sc = s_score[gidx];
+            OutWt.v[out_base + k] = sc;
+            sum_sc += sc;
+            s_sel[gidx] = -3.402823466e+38;
+        }
+        barrier();
+    }
+
+    // 3. Normalize top-k probabilities and apply routed_scaling_factor
+    if (tid == 0u) {
+        float inv = pc.scale / (sum_sc + 1e-20);
+        for (uint k = 0u; k < pc.topk; ++k) {
+            OutWt.v[out_base + k] *= inv;
+        }
+    }
+}

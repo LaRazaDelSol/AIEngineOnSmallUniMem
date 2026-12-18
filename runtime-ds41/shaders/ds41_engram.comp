@@ -1,0 +1,55 @@
+#version 460
+// ds41_engram.comp -- Engram (L1, L14) for DS4.1 (reference ds41_fp8blk.cuh engram_rows, ds41_engram.cuh gate).
+// mode 0 ROWS grid(T*24): erows[t][c*256+d] = bf16(e2m1(nib) * 2^(e-127)) from the MXFP4 rows
+//                         (136 B/row: 128 B nibbles, element 2j low / 2j+1 high, then 8 e8m0 scales per 32).
+// mode 1 GATE grid(4, T): per hc lane c: key = kv[t][c], val = kv[t][4];
+//   rstd = rsqrt(|h|^2/E + eps) * rsqrt(|key|^2/E + eps); dot = (sum h*qw*kw*key) * rstd / sqrt(E);
+//   z = sign(dot) * sqrt(max(|dot|, 1e-6)); h = bf16(h + sigmoid(z) * val)
+#extension GL_GOOGLE_include_directive : require
+#include "ds41_common.glsl"
+layout(local_size_x = 256) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t a, b, c, d;
+    uint mode, E, n_rows, pad;
+    float eps;
+} pc;
+
+shared float red[3][4];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    if (pc.mode == 0u) {
+        const uint r = gl_WorkGroupID.x;
+        if (r >= pc.n_rows || tid >= 128u) return;
+        U8 RAW = U8(pc.a + uint64_t(r) * 136ul);
+        F32 OUT = F32(pc.b + uint64_t(r) * 256ul * 4ul);
+        const uint by = uint(RAW.v[tid]);
+        const float s = e8m0_to_f32(uint(RAW.v[128u + (tid >> 4)]));   // elements 2*tid, 2*tid+1 share block tid/16
+        OUT.v[2u * tid] = bf16r(fp4_nibble_to_f32(by & 0xFu) * s);
+        OUT.v[2u * tid + 1u] = bf16r(fp4_nibble_to_f32(by >> 4) * s);
+        return;
+    }
+    const uint c = gl_WorkGroupID.x, t = gl_WorkGroupID.y, E = pc.E;
+    F32 H = F32(pc.a + (uint64_t(t) * 4ul + c) * E * 4ul);
+    F32 KEY = F32(pc.b + (uint64_t(t) * 5ul + c) * E * 4ul);
+    F32 VAL = F32(pc.b + (uint64_t(t) * 5ul + 4ul) * E * 4ul);
+    F32 QW = F32(pc.c + uint64_t(c) * E * 4ul);
+    F32 KW = F32(pc.d + uint64_t(c) * E * 4ul);
+    float sh = 0.0, sk = 0.0, sd = 0.0;
+    for (uint d = tid; d < E; d += 256u) {
+        const float hv = H.v[d], kv = KEY.v[d], w = QW.v[d] * KW.v[d];
+        sh += hv * hv; sk += kv * kv; sd += hv * w * kv;
+    }
+    sh = subgroupAdd(sh); sk = subgroupAdd(sk); sd = subgroupAdd(sd);
+    if (gl_SubgroupInvocationID == 0u) { red[0][gl_SubgroupID] = sh; red[1][gl_SubgroupID] = sk; red[2][gl_SubgroupID] = sd; }
+    barrier();
+    float a = 0.0, b = 0.0, e = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) { a += red[0][i]; b += red[1][i]; e += red[2][i]; }
+    const float rstd = inversesqrt(a / float(E) + pc.eps) * inversesqrt(b / float(E) + pc.eps);
+    const float dt = e * rstd * inversesqrt(float(E));
+    const float mag = sqrt(max(abs(dt), 1e-6));
+    const float z = dt < 0.0 ? -mag : mag;
+    const float gate = 1.0 / (1.0 + exp(-z));
+    for (uint d = tid; d < E; d += 256u) H.v[d] = bf16r(H.v[d] + gate * VAL.v[d]);
+}

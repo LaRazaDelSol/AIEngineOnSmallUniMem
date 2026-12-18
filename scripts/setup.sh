@@ -15,6 +15,9 @@
 #           it converts (the n-gram table alone is 102 GB), hours of download and conversion.
 #   glm     GLM-5.3-Flash 321B. Experts stream from the SSD. ~18-20 tok/s. ~93 GiB download + ~75 GiB pack, repacked from
 #           the public EXL3 release as "glm205" (the author's faster custom "glm2rl2" pack is not published).
+#   ds41    DeepSeek-V4.1-Flash-1214 (763B / 16B active) at hVQ 1.6 bpw + MXFP4 Engram + DSpark MTP + runtime rank-2
+#           abliteration. ~10-18 tok/s decode, ~300-440 tok/s prefill, 1M ctx. Needs ~215 GiB free (supports
+#           DS41_FROM_SPARK=user@host:/path for resumable rsync from a DGX Spark).
 #
 # What this script does NOT do: the kernel and boot-parameter setup (README, Setup step 1) needs a soft reboot in the
 # middle, so it cannot be automated from inside one run. `doctor` checks it and prints the exact commands if it is missing.
@@ -35,8 +38,8 @@ bad()  { printf '  FAIL  %s\n' "$*"; FAILS=$((FAILS+1)); }
 die()  { printf '\n  STOPPED: %s\n' "$*" >&2; exit 1; }
 mkdir -p "$R" 2>/dev/null || true
 
-need_model() { case "$MODEL" in qwen4|qwen38|glm) ;; *) die "name a model: bash scripts/setup.sh $CMD qwen4|qwen38|glm";; esac; }
-engine_running() { pgrep -f '(^|/)((glm|qwen4)_)?(flash_)?decode( |$)|(glm|qwen4|ps5lm)_server\.py' >/dev/null; }
+need_model() { case "$MODEL" in qwen4|qwen38|glm|ds41) ;; *) die "name a model: bash scripts/setup.sh $CMD qwen4|qwen38|glm|ds41";; esac; }
+engine_running() { pgrep -f '(^|/)((glm|qwen4|ds41)_)?(flash_)?decode( |$)|(glm|qwen4|ds41|ps5lm)_server\.py' >/dev/null; }
 free_gib() { df -P --block-size=1G "$R" 2>/dev/null | awk 'NR==2{print $4}'; }
 need_disk() {
   local have; have=$(free_gib)
@@ -73,7 +76,7 @@ doctor() {
   engine_running && warn "an engine is running: that is fine for 'serve', but build and fetch need it stopped"
   echo "  note: AI mode has no NTP, so the clock drifts; if a build misbehaves set it: sudo date -s '<now>'"
   say "result"
-  if [ "$FAILS" -eq 0 ]; then ok "ready: bash scripts/setup.sh all qwen4   (or qwen38, glm)"; else
+  if [ "$FAILS" -eq 0 ]; then ok "ready: bash scripts/setup.sh all qwen4   (or qwen38, glm, ds41)"; else
     printf '  %s problem(s) marked FAIL above. Fix them and run doctor again.\n' "$FAILS"; fi
   return "$FAILS"
 }
@@ -89,6 +92,9 @@ build() {
             cmake --build "$R/build-qwen4" --target qwen4_flash_decode qwen4_shaders ;;
     glm)    cmake -S "$SRC/runtime-glm" -B "$R/build-glm" -G Ninja -DCMAKE_BUILD_TYPE=Release -DPS5LM_HIP=OFF && \
             cmake --build "$R/build-glm" --target glm_flash_decode ps5lm_shaders ;;
+    ds41)   [ -f "$SRC/runtime-ds41/CMakeLists.txt" ] || die "runtime-ds41/CMakeLists.txt is missing."
+            cmake -S "$SRC/runtime-ds41" -B "$R/build-ds41" -G Ninja -DCMAKE_BUILD_TYPE=Release && \
+            cmake --build "$R/build-ds41" --target ds41_flash_decode ds41_shaders ;;
   esac || die "the build failed; the compiler error is just above. Common causes: a missing package (run doctor), the engine still running, or a wrong clock."
   ok "built $MODEL"
 }
@@ -131,6 +137,22 @@ fetch() {
       mkdir -p "$G"
       python3 "$SRC/runtime-glm/tools/glm/pack_glm.py" "$R/glm-exl3" "$G" glm205 || die "packing failed (resumable: run again)"
       ;;
+    ds41)
+      local D=$R/ds41
+      if have_files "$D/ds41_hvq16.pack" "$D/ds41_trunk_k4.safetensors" "$D/ds41_engram_mxfp4.bin" "$D/tokenizer.json"; then ok "ds41 files already present"; return; fi
+      need_disk 215
+      mkdir -p "$D"
+      if [ -n "${DS41_FROM_SPARK:-}" ]; then
+        say "syncing pre-packed ds41 artifacts from ${DS41_FROM_SPARK} (resumable rsync)"
+        rsync -avh --partial --inplace --progress "${DS41_FROM_SPARK%/}/" "$D/" || die "rsync failed; rerun to resume"
+        [ -f "$D/SHA256SUMS" ] && (cd "$D" && sha256sum -c SHA256SUMS) || warn "no SHA256SUMS verified"
+      else
+        [ -f "$SRC/runtime-ds41/tools/pack_ds41.py" ] || die "runtime-ds41/tools/pack_ds41.py not present yet; pack on DGX Spark and set DS41_FROM_SPARK=user@host:/path"
+        hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 tokenizer.json tokenizer_config.json chat_template.jinja config.json --local-dir "$D" || die "tokenizer download failed"
+        hf download mrfakename/DeepSeek-V4.1-Flash-1214-abliterated-GGUF abliteration-edit.npz --local-dir "$D" || warn "abliteration-edit.npz download failed (Uncensored toggle will be disabled)"
+        python3 "$SRC/runtime-ds41/tools/pack_ds41.py" --out "$D" || die "ds41 packing failed (resumable: run again)"
+      fi
+      ;;
   esac
   ok "$MODEL files are ready"
 }
@@ -139,7 +161,7 @@ serve() {
   need_model
   say "start $MODEL"
   local MODE
-  case $MODEL in qwen4) MODE=qwen4-resident;; qwen38) MODE=qwen-flash-next;; glm) MODE=glm;; esac
+  case $MODEL in qwen4) MODE=qwen4-resident;; qwen38) MODE=qwen-flash-next;; glm) MODE=glm;; ds41) MODE=ds41;; esac
   if [ "$MODEL" = glm ] && [ ! -f "$R/glm/glm2rl2.pack" ]; then export GLM_PACK=glm205; fi
   bash "$SRC/scripts/console/model_switch.sh" "$MODE" || die "could not start $MODE; the message above says what is missing (usually build or fetch has not run)"
   printf '  waiting for the engine to load (the first start takes a few minutes while it warms)'
@@ -153,7 +175,7 @@ serve() {
     ok "running. Dashboard and chat: http://$IP:8080   API (OpenAI and Anthropic compatible): http://$IP:8081"
     echo "  switch models later from the dashboard's model cards, or: bash scripts/console/model_switch.sh status"
   else
-    case $MODEL in qwen4) L=$R/qwen4/server.log;; qwen38) L=$R/qfn_server.log;; glm) L=$R/glm/server.log;; esac
+    case $MODEL in qwen4) L=$R/qwen4/server.log;; qwen38) L=$R/qfn_server.log;; glm) L=$R/glm/server.log;; ds41) L=$R/ds41/server.log;; esac
     echo "  the engine did not answer within 8 minutes. Last log lines ($L):"; tail -15 "$L" 2>/dev/null | sed 's/^/    /'
     die "not healthy; read the log above. If it says out of memory, make sure nothing else is running (model_switch.sh status)."
   fi

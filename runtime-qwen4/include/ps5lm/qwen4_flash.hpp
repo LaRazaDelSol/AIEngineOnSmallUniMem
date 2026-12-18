@@ -37,6 +37,8 @@ struct EngineOpts {
     std::string kv_store;   // optional NVMe session store + 1M cold KV spill dir
     double kv_store_gb = 16.0;
     std::string vision;     // optional vision safetensors path (or "auto")
+    std::string ablit;      // optional OpenUncensored edit.safetensors path (or "auto")
+    float ablit_scale = 0.0f; // initial abliteration scale (0.0 = stock/off, 1.0 = uncensored/on)
     bool prof = false;
     bool mtp = false;
     uint32_t pool_slots = 0;       // hybrid expert pool slots (0 = auto >= 384)
@@ -92,7 +94,7 @@ struct PcRouter {
 };
 struct PcMoeOps {
     uint64_t pack_base, eid_ptr, wt_ptr, a_ptr, b_ptr, c_ptr;
-    uint32_t slot_bytes, mode;
+    uint32_t slot_bytes, mode, kh_d, kh_gu;
 };
 struct PcLinIO {
     uint64_t a, b, c;
@@ -181,10 +183,14 @@ public:
     vk::Buffer trunk_buf;
     vk::Buffer slot_tbl_buf;
     vk::Buffer ent_tbl_buf;
+    vk::Buffer ablit_buf;
+    std::array<uint64_t, NUM_LAYERS> ablit_ptr{};
+    uint32_t ablit_layers = 0;
+    float ablit_scale_val = 0.0f;
     std::vector<vk::Buffer> exp_bufs;
     std::array<uint64_t, NUM_LAYERS + 1> exp_base{};
     std::array<uint32_t, NUM_LAYERS + 1> exp_slot{};
-    std::array<uint32_t, NUM_LAYERS + 1> exp_k2{};
+    std::array<uint32_t, NUM_LAYERS + 1> exp_k2{}, exp_k2_dn{};
     std::array<bool, NUM_LAYERS + 1> exp_resident{};
     Qwen4HybridPool hybrid_pool;
     bool has_pooled_layers = false;
@@ -343,6 +349,7 @@ public:
             }
         }
         load_pipelines();
+        load_ablit();
         load_trunk();
         load_experts();
         alloc_state_and_scratch();
@@ -361,6 +368,7 @@ public:
         ctx.destroy(trunk_buf);
         ctx.destroy(slot_tbl_buf);
         ctx.destroy(ent_tbl_buf);
+        ctx.destroy(ablit_buf);
         for (int i = 0; i < 4; ++i) {
             ctx.destroy(gdn_S_ring[i]);
             ctx.destroy(gdn_conv_ring[i]);
@@ -502,7 +510,110 @@ public:
         e.hyper = (const uint8_t*)scratch_buf.map + sc.hyper; e.hyper_sz = 8192ull * 4ull;
         return e;
     }
-    bool sess_on() const { return sess.on; }
+    bool ablit_available() const { return ablit_layers > 0u; }
+    bool ablit_enabled() const { return ablit_layers > 0u && ablit_scale_val != 0.0f; }
+    float ablit_scale() const { return ablit_scale_val; }
+    void set_ablit(float s) {
+        if (ablit_layers == 0u || !ablit_buf.map) { ablit_scale_val = 0.0f; return; }
+        if (ctx.dev) vkDeviceWaitIdle(ctx.dev);
+        ablit_scale_val = s;
+        std::memcpy(ablit_buf.map, &ablit_scale_val, sizeof(float));
+    }
+    void load_ablit() {
+        if (opt.ablit.empty()) return;
+        std::string ap = (opt.ablit == "auto") ? (opt.dir + "/ablit_openuncensored.safetensors") : opt.ablit;
+        std::ifstream f(ap, std::ios::binary);
+        if (!f) {
+            std::fprintf(stderr, "[qwen4] ablit: not found at %s (continuing stock-only)\n", ap.c_str());
+            return;
+        }
+        uint64_t hlen = 0;
+        f.read(reinterpret_cast<char*>(&hlen), 8);
+        if (!f || hlen == 0 || hlen > (64ull << 20)) {
+            std::fprintf(stderr, "[qwen4] ablit: invalid safetensors header in %s\n", ap.c_str());
+            return;
+        }
+        std::string hdr(size_t(hlen), '\0');
+        f.read(hdr.data(), std::streamsize(hlen));
+        if (!f) return;
+        const uint64_t data_base = 8ull + hlen;
+        struct LayerEdit { bool has_b = false; uint64_t b0 = 0, b1 = 0; bool has_s = false; uint64_t s0 = 0, s1 = 0; };
+        std::array<LayerEdit, NUM_LAYERS> edits{};
+        auto parse_offsets = [&](size_t pos, uint64_t& o0, uint64_t& o1) -> bool {
+            size_t ob = hdr.find("\"data_offsets\"", pos);
+            if (ob == std::string::npos) return false;
+            size_t lb = hdr.find('[', ob);
+            size_t rb = (lb != std::string::npos) ? hdr.find(']', lb) : std::string::npos;
+            if (lb == std::string::npos || rb == std::string::npos) return false;
+            size_t cm = hdr.find(',', lb);
+            if (cm == std::string::npos || cm > rb) return false;
+            o0 = std::stoull(hdr.substr(lb + 1, cm - lb - 1));
+            o1 = std::stoull(hdr.substr(cm + 1, rb - cm - 1));
+            return o1 > o0;
+        };
+        for (uint32_t l = 0; l < NUM_LAYERS; ++l) {
+            const std::string ls = "layers." + std::to_string(l) + ".";
+            const char* suffixes[3] = {"linear_attn.out_proj.weight", "self_attn.o_proj.weight", "mlp.shared_expert.down_proj.weight"};
+            for (const char* suf : suffixes) {
+                std::string kb = ls + suf + ".B\"";
+                size_t pb = hdr.find(kb);
+                if (pb == std::string::npos) continue;
+                uint64_t o0 = 0, o1 = 0;
+                if (!parse_offsets(pb + kb.size(), o0, o1) || (o1 - o0) != 2048ull * 2ull * 4ull) continue;
+                edits[l].has_b = true; edits[l].b0 = o0; edits[l].b1 = o1;
+                std::string ks = ls + suf + ".s\"";
+                size_t ps = hdr.find(ks);
+                if (ps != std::string::npos) {
+                    uint64_t so0 = 0, so1 = 0;
+                    if (parse_offsets(ps + ks.size(), so0, so1) && (so1 - so0) == 4ull) {
+                        edits[l].has_s = true; edits[l].s0 = so0; edits[l].s1 = so1;
+                    }
+                }
+                break;
+            }
+        }
+        uint32_t cnt = 0;
+        for (uint32_t l = 0; l < NUM_LAYERS; ++l) if (edits[l].has_b) ++cnt;
+        if (cnt == 0u) {
+            std::fprintf(stderr, "[qwen4] ablit: no compatible [2048,2] FP32 layers found in %s\n", ap.c_str());
+            return;
+        }
+        const uint64_t layer_bytes = 2ull * 2048ull * 4ull;
+        const uint64_t tot_bytes = 256ull + uint64_t(cnt) * layer_bytes;
+        ablit_buf = alloc_gpu(tot_bytes);
+        std::memset(ablit_buf.map, 0, size_t(tot_bytes));
+        ablit_scale_val = opt.ablit_scale;
+        std::memcpy(ablit_buf.map, &ablit_scale_val, sizeof(float));
+        std::vector<float> tmp(2048u * 2u);
+        uint64_t off = 256ull;
+        for (uint32_t l = 0; l < NUM_LAYERS; ++l) {
+            if (!edits[l].has_b) continue;
+            float sv = 1.0f;
+            if (edits[l].has_s) {
+                f.seekg(std::streamoff(data_base + edits[l].s0), std::ios::beg);
+                f.read(reinterpret_cast<char*>(&sv), 4);
+            }
+            f.seekg(std::streamoff(data_base + edits[l].b0), std::ios::beg);
+            f.read(reinterpret_cast<char*>(tmp.data()), std::streamsize(tmp.size() * 4ull));
+            if (!f) {
+                std::fprintf(stderr, "[qwen4] ablit: read error on layer %u\n", l);
+                ctx.destroy(ablit_buf); ablit_ptr.fill(0); ablit_layers = 0; ablit_scale_val = 0.0f;
+                return;
+            }
+            const float k = std::sqrt(std::max(0.0f, sv));
+            auto* dst = reinterpret_cast<float*>(static_cast<uint8_t*>(ablit_buf.map) + off);
+            for (uint32_t c = 0; c < 2048u; ++c) {
+                dst[c]        = k * tmp[c * 2u + 0u];
+                dst[2048u + c] = k * tmp[c * 2u + 1u];
+            }
+            ablit_ptr[l] = ablit_buf.addr + off;
+            off += layer_bytes;
+        }
+        ablit_layers = cnt;
+        std::fprintf(stderr, "[qwen4] ablit: loaded %u layers (%.1f KiB) from %s (scale=%.2f)\n",
+                     ablit_layers, double(tot_bytes) / 1024.0, ap.c_str(), ablit_scale_val);
+    }
+    bool sess_on() const { return sess.on && !ablit_enabled(); }
     Q4SessionStore::Hit sess_best(const std::vector<uint32_t>& ids, size_t limit) const { return sess.best(ids, limit); }
     void session_save(int& bidx, const std::vector<uint32_t>& toks) {
         if (!sess.on) return;
@@ -724,7 +835,7 @@ public:
             vk::Ctx::barrier(c);
             emit_exl3_lin(c, L.o_proj, S0 + sc.qsa_o, S0 + sc.block_out);
         }
-        emit_hc_inject(c);
+        emit_hc_inject(c, l);
         emit_hc_pre(c, L.mlp_hc, true);
     }
 
@@ -736,40 +847,40 @@ public:
         uint64_t xh_u = S0 + sc.xh_gu + 8ull * 2048ull * 4ull;
         uint64_t g_raw = S0 + sc.gu_raw;
         uint64_t u_raw = S0 + sc.gu_raw + 8ull * 512ull * 4ull;
-        const uint32_t kh = exp_k2[l];
-        const uint32_t tbytes = 65536u * kh;
+        const uint32_t kh = exp_k2[l], kh_dn = exp_k2_dn[l];
+        const uint32_t tb_dn = 65536u * kh_dn, tb_gu = 65536u * kh;
         const uint32_t off_d_tr = 5124u;
-        const uint32_t off_g_tr = 5124u + tbytes + 5124u;
-        const uint32_t off_u_tr = off_g_tr + tbytes + 5124u;
+        const uint32_t off_g_tr = 5124u + tb_dn + 5124u;
+        const uint32_t off_u_tr = off_g_tr + tb_gu + 5124u;
 
         emit_lin_out(c, L.sh_gate, S0 + sc.lin_yt,  S0 + sc.sh_g, ns_sg);
         emit_lin_out(c, L.sh_up,   S0 + sc.lin_yt2, S0 + sc.sh_u, ns_su);
-        PcMoeOps m0{m_base, S0 + sc.eid, S0 + sc.wt, S0 + sc.x_in, xh_g, xh_u, m_slot, 0};
+        PcMoeOps m0{m_base, S0 + sc.eid, S0 + sc.wt, S0 + sc.x_in, xh_g, xh_u, m_slot, 0, kh_dn, kh};
         vk::Ctx::dispatch(c, pMoe, &m0, 128, 1, 1);
         vk::Ctx::barrier(c);
 
-        PcMoeOps sh_act{0, 0, 0, S0 + sc.sh_g, S0 + sc.sh_u, S0 + sc.sh_act, 0, 3};
+        PcMoeOps sh_act{0, 0, 0, S0 + sc.sh_g, S0 + sc.sh_u, S0 + sc.sh_act, 0, 3, 0, 0};
         vk::Ctx::dispatch(c, pMoe, &sh_act, 4, 1, 1);
         PcXmv xgu{S0 + sc.slot_addrs, xh_g, g_raw, 128, 32, off_g_tr, off_u_tr, 2048, 8 * 2048, 512, 8 * 512};
         vk::Ctx::dispatch(c, xmv_pipe(kh), &xgu, 16, 2, 8);
         vk::Ctx::barrier(c);
 
         emit_lin_in(c, L.sh_down, S0 + sc.sh_act, S0 + sc.lin_xt);
-        PcMoeOps m1{m_base, S0 + sc.eid, S0 + sc.wt, g_raw, u_raw, S0 + sc.xh_d, m_slot, 1};
+        PcMoeOps m1{m_base, S0 + sc.eid, S0 + sc.wt, g_raw, u_raw, S0 + sc.xh_d, m_slot, 1, kh_dn, kh};
         vk::Ctx::dispatch(c, pMoe, &m1, 32, 1, 1);
         vk::Ctx::barrier(c);
 
         uint32_t ns_sd = emit_lin_xmv(c, L.sh_down, S0 + sc.lin_xt, S0 + sc.lin_yt);
         PcXmv xd{S0 + sc.slot_addrs, S0 + sc.xh_d, S0 + sc.d_raw, 32, 128, off_d_tr, 0, 512, 0, 2048, 0};
-        vk::Ctx::dispatch(c, xmv_pipe(kh), &xd, 64, 1, 8);
+        vk::Ctx::dispatch(c, xmv_pipe(kh_dn), &xd, 64, 1, 8);
         vk::Ctx::barrier(c);
 
         emit_lin_out(c, L.sh_down, S0 + sc.lin_yt, S0 + sc.sh_out, ns_sd);
         vk::Ctx::barrier(c);
-        PcMoeOps m2{m_base, S0 + sc.eid, S0 + sc.wt, S0 + sc.d_raw, S0 + sc.sh_out, S0 + sc.block_out, m_slot, 2};
+        PcMoeOps m2{m_base, S0 + sc.eid, S0 + sc.wt, S0 + sc.d_raw, S0 + sc.sh_out, S0 + sc.block_out, m_slot, 2, kh_dn, kh};
         vk::Ctx::dispatch(c, pMoe, &m2, 16, 1, 1);
         vk::Ctx::barrier(c);
-        emit_hc_inject(c);
+        emit_hc_inject(c, l);
     }
 
     void run_step_hybrid(uint32_t sidx, bool need_logits) {
@@ -870,7 +981,7 @@ public:
             }
 
             // Attention residual inject
-            emit_hc_inject(c);
+            emit_hc_inject(c, l);
 
             // 3. MLP Hyper-Connection (pre-mix)
             emit_hc_pre(c, L.mlp_hc, true);
@@ -881,11 +992,11 @@ public:
             uint64_t xh_u = S0 + sc.xh_gu + 8ull * 2048ull * 4ull;
             uint64_t g_raw = S0 + sc.gu_raw;
             uint64_t u_raw = S0 + sc.gu_raw + 8ull * 512ull * 4ull;
-            const uint32_t kh = exp_k2[l];
-            const uint32_t tbytes = 65536u * kh;
+            const uint32_t kh = exp_k2[l], kh_dn = exp_k2_dn[l];
+            const uint32_t tb_dn = 65536u * kh_dn, tb_gu = 65536u * kh;
             const uint32_t off_d_tr = 5124u;
-            const uint32_t off_g_tr = 5124u + tbytes + 5124u;
-            const uint32_t off_u_tr = off_g_tr + tbytes + 5124u;
+            const uint32_t off_g_tr = 5124u + tb_dn + 5124u;
+            const uint32_t off_u_tr = off_g_tr + tb_gu + 5124u;
 
             // Stage A: Router Mode 0 + Shared gate/up LinIn
             PcRouter pr0{S0 + sc.x_in, L.router_w, L.sh_gate_w, S0 + sc.eid, S0 + sc.wt, S0 + sc.slot_addrs, exp_base[l], S0 + sc.router_logits, exp_slot[l], 0, 1};
@@ -904,12 +1015,12 @@ public:
             // Stage C: Shared gate/up LinOut + Routed had_in_gu
             emit_lin_out(c, L.sh_gate, S0 + sc.lin_yt,  S0 + sc.sh_g, ns_sg);
             emit_lin_out(c, L.sh_up,   S0 + sc.lin_yt2, S0 + sc.sh_u, ns_su);
-            PcMoeOps m0{exp_base[l], S0 + sc.eid, S0 + sc.wt, S0 + sc.x_in, xh_g, xh_u, exp_slot[l], 0};
+            PcMoeOps m0{exp_base[l], S0 + sc.eid, S0 + sc.wt, S0 + sc.x_in, xh_g, xh_u, exp_slot[l], 0, kh_dn, kh};
             vk::Ctx::dispatch(c, pMoe, &m0, 128, 1, 1);
             vk::Ctx::barrier(c);
 
             // Stage D: Shared SwiGLU + Routed gate/up XMV
-            PcMoeOps sh_act{0, 0, 0, S0 + sc.sh_g, S0 + sc.sh_u, S0 + sc.sh_act, 0, 3};
+            PcMoeOps sh_act{0, 0, 0, S0 + sc.sh_g, S0 + sc.sh_u, S0 + sc.sh_act, 0, 3, 0, 0};
             vk::Ctx::dispatch(c, pMoe, &sh_act, 4, 1, 1);
             PcXmv xgu{S0 + sc.slot_addrs, xh_g, g_raw, 128, 32, off_g_tr, off_u_tr, 2048, 8 * 2048, 512, 8 * 512};
             vk::Ctx::dispatch(c, xmv_pipe(kh), &xgu, 16, 2, 8);
@@ -917,25 +1028,25 @@ public:
 
             // Stage E: Shared down LinIn + Routed act_had_d
             emit_lin_in(c, L.sh_down, S0 + sc.sh_act, S0 + sc.lin_xt);
-            PcMoeOps m1{exp_base[l], S0 + sc.eid, S0 + sc.wt, g_raw, u_raw, S0 + sc.xh_d, exp_slot[l], 1};
+            PcMoeOps m1{exp_base[l], S0 + sc.eid, S0 + sc.wt, g_raw, u_raw, S0 + sc.xh_d, exp_slot[l], 1, kh_dn, kh};
             vk::Ctx::dispatch(c, pMoe, &m1, 32, 1, 1);
             vk::Ctx::barrier(c);
 
             // Stage F: Shared down XMV + Routed down XMV
             uint32_t ns_sd = emit_lin_xmv(c, L.sh_down, S0 + sc.lin_xt, S0 + sc.lin_yt);
             PcXmv xd{S0 + sc.slot_addrs, S0 + sc.xh_d, S0 + sc.d_raw, 32, 128, off_d_tr, 0, 512, 0, 2048, 0};
-            vk::Ctx::dispatch(c, xmv_pipe(kh), &xd, 64, 1, 8);
+            vk::Ctx::dispatch(c, xmv_pipe(kh_dn), &xd, 64, 1, 8);
             vk::Ctx::barrier(c);
 
             // Stage G: Shared down LinOut -> barrier -> Combine
             emit_lin_out(c, L.sh_down, S0 + sc.lin_yt, S0 + sc.sh_out, ns_sd);
             vk::Ctx::barrier(c);
-            PcMoeOps m2{exp_base[l], S0 + sc.eid, S0 + sc.wt, S0 + sc.d_raw, S0 + sc.sh_out, S0 + sc.block_out, exp_slot[l], 2};
+            PcMoeOps m2{exp_base[l], S0 + sc.eid, S0 + sc.wt, S0 + sc.d_raw, S0 + sc.sh_out, S0 + sc.block_out, exp_slot[l], 2, kh_dn, kh};
             vk::Ctx::dispatch(c, pMoe, &m2, 16, 1, 1);
             vk::Ctx::barrier(c);
 
             // MLP residual inject
-            emit_hc_inject(c);
+            emit_hc_inject(c, l);
         }
 
         if (need_logits) {
@@ -1053,33 +1164,33 @@ public:
                                    reinterpret_cast<uint64_t*>(base + sc.slot_addrs), nullptr);
         vkResetCommandBuffer(cb, 0);
         vk::Ctx::begin(cb, true);
-        const uint32_t kh = exp_k2[NUM_LAYERS];
+        const uint32_t kh = exp_k2[NUM_LAYERS], kh_dn = exp_k2_dn[NUM_LAYERS];
         const auto& pMoe = moe_pipe(kh);
-        const uint32_t tbytes = 65536u * kh;
-        const uint32_t off_d_tr = 5124u, off_g_tr = 5124u + tbytes + 5124u, off_u_tr = off_g_tr + tbytes + 5124u;
+        const uint32_t tb_dn = 65536u * kh_dn, tb_gu = 65536u * kh;
+        const uint32_t off_d_tr = 5124u, off_g_tr = 5124u + tb_dn + 5124u, off_u_tr = off_g_tr + tb_gu + 5124u;
         uint64_t xh_g = S0 + sc.xh_gu, xh_u = S0 + sc.xh_gu + 8ull * 2048ull * 4ull;
         uint64_t g_raw = S0 + sc.gu_raw, u_raw = S0 + sc.gu_raw + 8ull * 512ull * 4ull;
         emit_lin_out(cb, L.sh_gate, S0 + sc.lin_yt,  S0 + sc.sh_g, ns_sg);
         emit_lin_out(cb, L.sh_up,   S0 + sc.lin_yt2, S0 + sc.sh_u, ns_su);
-        PcMoeOps m0{S0 + sc.eid_slots, S0 + sc.eid, S0 + sc.wt, S0 + sc.x_in, xh_g, xh_u, 0, 0};
+        PcMoeOps m0{S0 + sc.eid_slots, S0 + sc.eid, S0 + sc.wt, S0 + sc.x_in, xh_g, xh_u, 0, 0, kh_dn, kh};
         vk::Ctx::dispatch(cb, pMoe, &m0, 128, 1, 1);
         vk::Ctx::barrier(cb);
-        PcMoeOps sh_act{0, 0, 0, S0 + sc.sh_g, S0 + sc.sh_u, S0 + sc.sh_act, 0, 3};
+        PcMoeOps sh_act{0, 0, 0, S0 + sc.sh_g, S0 + sc.sh_u, S0 + sc.sh_act, 0, 3, 0, 0};
         vk::Ctx::dispatch(cb, pMoe, &sh_act, 4, 1, 1);
         PcXmv xgu{S0 + sc.slot_addrs, xh_g, g_raw, 128, 32, off_g_tr, off_u_tr, 2048, 8 * 2048, 512, 8 * 512};
         vk::Ctx::dispatch(cb, xmv_pipe(kh), &xgu, 16, 2, 8);
         vk::Ctx::barrier(cb);
         emit_lin_in(cb, L.sh_down, S0 + sc.sh_act, S0 + sc.lin_xt);
-        PcMoeOps m1{S0 + sc.eid_slots, S0 + sc.eid, S0 + sc.wt, g_raw, u_raw, S0 + sc.xh_d, 0, 1};
+        PcMoeOps m1{S0 + sc.eid_slots, S0 + sc.eid, S0 + sc.wt, g_raw, u_raw, S0 + sc.xh_d, 0, 1, kh_dn, kh};
         vk::Ctx::dispatch(cb, pMoe, &m1, 32, 1, 1);
         vk::Ctx::barrier(cb);
         uint32_t ns_sd = emit_lin_xmv(cb, L.sh_down, S0 + sc.lin_xt, S0 + sc.lin_yt);
         PcXmv xd{S0 + sc.slot_addrs, S0 + sc.xh_d, S0 + sc.d_raw, 32, 128, off_d_tr, 0, 512, 0, 2048, 0};
-        vk::Ctx::dispatch(cb, xmv_pipe(kh), &xd, 64, 1, 8);
+        vk::Ctx::dispatch(cb, xmv_pipe(kh_dn), &xd, 64, 1, 8);
         vk::Ctx::barrier(cb);
         emit_lin_out(cb, L.sh_down, S0 + sc.lin_yt, S0 + sc.sh_out, ns_sd);
         vk::Ctx::barrier(cb);
-        PcMoeOps m2{S0 + sc.eid_slots, S0 + sc.eid, S0 + sc.wt, S0 + sc.d_raw, S0 + sc.sh_out, S0 + sc.block_out, 0, 2};
+        PcMoeOps m2{S0 + sc.eid_slots, S0 + sc.eid, S0 + sc.wt, S0 + sc.d_raw, S0 + sc.sh_out, S0 + sc.block_out, 0, 2, kh_dn, kh};
         vk::Ctx::dispatch(cb, pMoe, &m2, 16, 1, 1);
         vk::Ctx::barrier(cb);
         { PcHc h3{S0 + sc.mtp_hyper, S0 + sc.block_out, S0 + sc.hc_inj, 0, 0, 3, 1e-6f}; vk::Ctx::dispatch(cb, pHc, &h3, 8, 1, 1); vk::Ctx::barrier(cb); }
@@ -1141,10 +1252,10 @@ public:
           PcHc h2{S0 + sc.x_norm, L.mlp_hc.w_up, S0 + sc.hc_z, S0 + sc.x_in, 0, 2, 1e-6f}; vk::Ctx::dispatch(cb_mtp, pHc, &h2, 512, 1, 1); vk::Ctx::barrier(cb_mtp); }
 
         // MoE (layer 40, K=2)
-        const uint32_t kh = exp_k2[NUM_LAYERS];
+        const uint32_t kh = exp_k2[NUM_LAYERS], kh_dn = exp_k2_dn[NUM_LAYERS];
         const auto& pMoe = moe_pipe(kh);
-        const uint32_t tbytes = 65536u * kh;
-        const uint32_t off_d_tr = 5124u, off_g_tr = 5124u + tbytes + 5124u, off_u_tr = off_g_tr + tbytes + 5124u;
+        const uint32_t tb_dn = 65536u * kh_dn, tb_gu = 65536u * kh;
+        const uint32_t off_d_tr = 5124u, off_g_tr = 5124u + tb_dn + 5124u, off_u_tr = off_g_tr + tb_gu + 5124u;
         uint64_t xh_g = S0 + sc.xh_gu, xh_u = S0 + sc.xh_gu + 8ull * 2048ull * 4ull;
         uint64_t g_raw = S0 + sc.gu_raw, u_raw = S0 + sc.gu_raw + 8ull * 512ull * 4ull;
 
@@ -1160,25 +1271,25 @@ public:
         vk::Ctx::barrier(cb_mtp);
         emit_lin_out(cb_mtp, L.sh_gate, S0 + sc.lin_yt,  S0 + sc.sh_g, ns_sg);
         emit_lin_out(cb_mtp, L.sh_up,   S0 + sc.lin_yt2, S0 + sc.sh_u, ns_su);
-        PcMoeOps m0{exp_base[NUM_LAYERS], S0 + sc.eid, S0 + sc.wt, S0 + sc.x_in, xh_g, xh_u, exp_slot[NUM_LAYERS], 0};
+        PcMoeOps m0{exp_base[NUM_LAYERS], S0 + sc.eid, S0 + sc.wt, S0 + sc.x_in, xh_g, xh_u, exp_slot[NUM_LAYERS], 0, kh_dn, kh};
         vk::Ctx::dispatch(cb_mtp, pMoe, &m0, 128, 1, 1);
         vk::Ctx::barrier(cb_mtp);
-        PcMoeOps sh_act{0, 0, 0, S0 + sc.sh_g, S0 + sc.sh_u, S0 + sc.sh_act, 0, 3};
+        PcMoeOps sh_act{0, 0, 0, S0 + sc.sh_g, S0 + sc.sh_u, S0 + sc.sh_act, 0, 3, 0, 0};
         vk::Ctx::dispatch(cb_mtp, pMoe, &sh_act, 4, 1, 1);
         PcXmv xgu{S0 + sc.slot_addrs, xh_g, g_raw, 128, 32, off_g_tr, off_u_tr, 2048, 8 * 2048, 512, 8 * 512};
         vk::Ctx::dispatch(cb_mtp, xmv_pipe(kh), &xgu, 16, 2, 8);
         vk::Ctx::barrier(cb_mtp);
         emit_lin_in(cb_mtp, L.sh_down, S0 + sc.sh_act, S0 + sc.lin_xt);
-        PcMoeOps m1{exp_base[NUM_LAYERS], S0 + sc.eid, S0 + sc.wt, g_raw, u_raw, S0 + sc.xh_d, exp_slot[NUM_LAYERS], 1};
+        PcMoeOps m1{exp_base[NUM_LAYERS], S0 + sc.eid, S0 + sc.wt, g_raw, u_raw, S0 + sc.xh_d, exp_slot[NUM_LAYERS], 1, kh_dn, kh};
         vk::Ctx::dispatch(cb_mtp, pMoe, &m1, 32, 1, 1);
         vk::Ctx::barrier(cb_mtp);
         uint32_t ns_sd = emit_lin_xmv(cb_mtp, L.sh_down, S0 + sc.lin_xt, S0 + sc.lin_yt);
         PcXmv xd{S0 + sc.slot_addrs, S0 + sc.xh_d, S0 + sc.d_raw, 32, 128, off_d_tr, 0, 512, 0, 2048, 0};
-        vk::Ctx::dispatch(cb_mtp, xmv_pipe(kh), &xd, 64, 1, 8);
+        vk::Ctx::dispatch(cb_mtp, xmv_pipe(kh_dn), &xd, 64, 1, 8);
         vk::Ctx::barrier(cb_mtp);
         emit_lin_out(cb_mtp, L.sh_down, S0 + sc.lin_yt, S0 + sc.sh_out, ns_sd);
         vk::Ctx::barrier(cb_mtp);
-        PcMoeOps m2{exp_base[NUM_LAYERS], S0 + sc.eid, S0 + sc.wt, S0 + sc.d_raw, S0 + sc.sh_out, S0 + sc.block_out, exp_slot[NUM_LAYERS], 2};
+        PcMoeOps m2{exp_base[NUM_LAYERS], S0 + sc.eid, S0 + sc.wt, S0 + sc.d_raw, S0 + sc.sh_out, S0 + sc.block_out, exp_slot[NUM_LAYERS], 2, kh_dn, kh};
         vk::Ctx::dispatch(cb_mtp, pMoe, &m2, 16, 1, 1);
         vk::Ctx::barrier(cb_mtp);
         { PcHc h3{S0 + sc.mtp_hyper, S0 + sc.block_out, S0 + sc.hc_inj, 0, 0, 3, 1e-6f}; vk::Ctx::dispatch(cb_mtp, pHc, &h3, 8, 1, 1); vk::Ctx::barrier(cb_mtp); }
@@ -1468,17 +1579,17 @@ public:
                 else emit_exl3_lin_nb(c, nb, L.o_proj, S0 + sc.qsa_o, S0 + sc.block_out);
             }
 
-            if (nb == 1u) { emit_hc_inject(c); emit_hc_pre(c, L.mlp_hc, true); }
-            else { emit_hc_inject_nb(c, nb); emit_hc_pre_nb(c, nb, L.mlp_hc, true); }
+            if (nb == 1u) { emit_hc_inject(c, l); emit_hc_pre(c, L.mlp_hc, true); }
+            else { emit_hc_inject_nb(c, nb, l); emit_hc_pre_nb(c, nb, L.mlp_hc, true); }
 
             const auto& pMoe = moe_pipe(exp_k2[l]);
             const uint64_t xh_g  = S0 + sc.xh_gu;
             const uint64_t xh_u  = S0 + sc.xh_gu + uint64_t(nb) * 8ull * 2048ull * 4ull;
             const uint64_t g_raw = S0 + sc.gu_raw;
             const uint64_t u_raw = S0 + sc.gu_raw + uint64_t(nb) * 8ull * 512ull * 4ull;
-            const uint32_t kh = exp_k2[l];
-            const uint32_t tbytes = 65536u * kh;
-            const uint32_t off_d_tr = 5124u, off_g_tr = 5124u + tbytes + 5124u, off_u_tr = off_g_tr + tbytes + 5124u;
+            const uint32_t kh = exp_k2[l], kh_dn = exp_k2_dn[l];
+            const uint32_t tb_dn = 65536u * kh_dn, tb_gu = 65536u * kh;
+            const uint32_t off_d_tr = 5124u, off_g_tr = 5124u + tb_dn + 5124u, off_u_tr = off_g_tr + tb_gu + 5124u;
 
             PcRouter pr0{S0 + sc.x_in, L.router_w, L.sh_gate_w, S0 + sc.eid, S0 + sc.wt, S0 + sc.slot_addrs, exp_base[l], S0 + sc.router_logits, exp_slot[l], 0, nb};
             vk::Ctx::dispatch(c, pRouter, &pr0, 257, 1, 1);
@@ -1495,11 +1606,11 @@ public:
 
             if (nb == 1u) { emit_lin_out(c, L.sh_gate, S0 + sc.lin_yt, S0 + sc.sh_g, ns_sg); emit_lin_out(c, L.sh_up, S0 + sc.lin_yt2, S0 + sc.sh_u, ns_su); }
             else { emit_lin_out_nb(c, nb, L.sh_gate, S0 + sc.lin_yt, S0 + sc.sh_g, ns_sg); emit_lin_out_nb(c, nb, L.sh_up, S0 + sc.lin_yt2, S0 + sc.sh_u, ns_su); }
-            PcMoeOps m0{exp_base[l], S0 + sc.eid, S0 + sc.wt, S0 + sc.x_in, xh_g, xh_u, exp_slot[l], 0};
+            PcMoeOps m0{exp_base[l], S0 + sc.eid, S0 + sc.wt, S0 + sc.x_in, xh_g, xh_u, exp_slot[l], 0, kh_dn, kh};
             vk::Ctx::dispatch(c, pMoe, &m0, 128, nb, 1);
             vk::Ctx::barrier(c);
 
-            PcMoeOps sh_act{0, 0, 0, S0 + sc.sh_g, S0 + sc.sh_u, S0 + sc.sh_act, 0, 3};
+            PcMoeOps sh_act{0, 0, 0, S0 + sc.sh_g, S0 + sc.sh_u, S0 + sc.sh_act, 0, 3, 0, 0};
             vk::Ctx::dispatch(c, pMoe, &sh_act, 4, nb, 1);
             if (nb == 1u) {
                 PcXmv xgu{S0 + sc.slot_addrs, xh_g, g_raw, 128, 32, off_g_tr, off_u_tr, 2048, 8 * 2048, 512, 8 * 512};
@@ -1512,28 +1623,28 @@ public:
 
             if (nb == 1u) emit_lin_in(c, L.sh_down, S0 + sc.sh_act, S0 + sc.lin_xt);
             else emit_lin_in_nb(c, nb, L.sh_down, S0 + sc.sh_act, S0 + sc.lin_xt);
-            PcMoeOps m1{exp_base[l], S0 + sc.eid, S0 + sc.wt, g_raw, u_raw, S0 + sc.xh_d, exp_slot[l], 1};
+            PcMoeOps m1{exp_base[l], S0 + sc.eid, S0 + sc.wt, g_raw, u_raw, S0 + sc.xh_d, exp_slot[l], 1, kh_dn, kh};
             vk::Ctx::dispatch(c, pMoe, &m1, 32, nb, 1);
             vk::Ctx::barrier(c);
 
             uint32_t ns_sd = (nb == 1u) ? emit_lin_xmv(c, L.sh_down, S0 + sc.lin_xt, S0 + sc.lin_yt) : emit_lin_xmv_nb(c, nb, L.sh_down, S0 + sc.lin_xt, S0 + sc.lin_yt);
             if (nb == 1u) {
                 PcXmv xd{S0 + sc.slot_addrs, S0 + sc.xh_d, S0 + sc.d_raw, 32, 128, off_d_tr, 0, 512, 0, 2048, 0};
-                vk::Ctx::dispatch(c, xmv_pipe(kh), &xd, 64, 1, 8);
+                vk::Ctx::dispatch(c, xmv_pipe(kh_dn), &xd, 64, 1, 8);
             } else {
                 PcXmvb xd{S0 + sc.slot_addrs, S0 + sc.xh_d, S0 + sc.d_raw, 32, 128, off_d_tr, 0, 512, 0, 2048, 0, 0, 0};
-                vk::Ctx::dispatch(c, xmvb_pipe(kh, nb), &xd, 64, 1, 8u * nb);
+                vk::Ctx::dispatch(c, xmvb_pipe(kh_dn, nb), &xd, 64, 1, 8u * nb);
             }
             vk::Ctx::barrier(c);
 
             if (nb == 1u) emit_lin_out(c, L.sh_down, S0 + sc.lin_yt, S0 + sc.sh_out, ns_sd);
             else emit_lin_out_nb(c, nb, L.sh_down, S0 + sc.lin_yt, S0 + sc.sh_out, ns_sd);
             vk::Ctx::barrier(c);
-            PcMoeOps m2{exp_base[l], S0 + sc.eid, S0 + sc.wt, S0 + sc.d_raw, S0 + sc.sh_out, S0 + sc.block_out, exp_slot[l], 2};
+            PcMoeOps m2{exp_base[l], S0 + sc.eid, S0 + sc.wt, S0 + sc.d_raw, S0 + sc.sh_out, S0 + sc.block_out, exp_slot[l], 2, kh_dn, kh};
             vk::Ctx::dispatch(c, pMoe, &m2, 16, nb, 1);
             vk::Ctx::barrier(c);
-            if (nb == 1u) emit_hc_inject(c);
-            else emit_hc_inject_nb(c, nb);
+            if (nb == 1u) emit_hc_inject(c, l);
+            else emit_hc_inject_nb(c, nb, l);
         }
         if (need_logits) {
             if (nb == 1u) {
@@ -1679,8 +1790,8 @@ public:
                 else emit_exl3_lin_nb(cb, nb, L.o_proj, S0 + sc.qsa_o, S0 + sc.block_out);
             }
 
-            if (nb == 1u) { emit_hc_inject(cb); emit_hc_pre(cb, L.mlp_hc, true); }
-            else { emit_hc_inject_nb(cb, nb); emit_hc_pre_nb(cb, nb, L.mlp_hc, true); }
+            if (nb == 1u) { emit_hc_inject(cb, l); emit_hc_pre(cb, L.mlp_hc, true); }
+            else { emit_hc_inject_nb(cb, nb, l); emit_hc_pre_nb(cb, nb, L.mlp_hc, true); }
 
             const bool res = exp_resident[l];
             const auto& pMoe = moe_pipe(exp_k2[l]);
@@ -1688,9 +1799,9 @@ public:
             const uint64_t xh_u  = S0 + sc.xh_gu + uint64_t(nb) * 8ull * 2048ull * 4ull;
             const uint64_t g_raw = S0 + sc.gu_raw;
             const uint64_t u_raw = S0 + sc.gu_raw + uint64_t(nb) * 8ull * 512ull * 4ull;
-            const uint32_t kh = exp_k2[l];
-            const uint32_t tbytes = 65536u * kh;
-            const uint32_t off_d_tr = 5124u, off_g_tr = 5124u + tbytes + 5124u, off_u_tr = off_g_tr + tbytes + 5124u;
+            const uint32_t kh = exp_k2[l], kh_dn = exp_k2_dn[l];
+            const uint32_t tb_dn = 65536u * kh_dn, tb_gu = 65536u * kh;
+            const uint32_t off_d_tr = 5124u, off_g_tr = 5124u + tb_dn + 5124u, off_u_tr = off_g_tr + tb_gu + 5124u;
 
             PcRouter pr0{S0 + sc.x_in, L.router_w, L.sh_gate_w, S0 + sc.eid, S0 + sc.wt, res ? (S0 + sc.slot_addrs) : 0ull, res ? exp_base[l] : 0ull, S0 + sc.router_logits, res ? exp_slot[l] : 0u, 0, nb};
             vk::Ctx::dispatch(cb, pRouter, &pr0, 257, 1, 1);
@@ -1723,11 +1834,11 @@ public:
             const uint32_t m_slot = res ? exp_slot[l] : 0u;
             if (nb == 1u) { emit_lin_out(cb, L.sh_gate, S0 + sc.lin_yt, S0 + sc.sh_g, ns_sg); emit_lin_out(cb, L.sh_up, S0 + sc.lin_yt2, S0 + sc.sh_u, ns_su); }
             else { emit_lin_out_nb(cb, nb, L.sh_gate, S0 + sc.lin_yt, S0 + sc.sh_g, ns_sg); emit_lin_out_nb(cb, nb, L.sh_up, S0 + sc.lin_yt2, S0 + sc.sh_u, ns_su); }
-            PcMoeOps m0{m_base, S0 + sc.eid, S0 + sc.wt, S0 + sc.x_in, xh_g, xh_u, m_slot, 0};
+            PcMoeOps m0{m_base, S0 + sc.eid, S0 + sc.wt, S0 + sc.x_in, xh_g, xh_u, m_slot, 0, kh_dn, kh};
             vk::Ctx::dispatch(cb, pMoe, &m0, 128, nb, 1);
             vk::Ctx::barrier(cb);
 
-            PcMoeOps sh_act{0, 0, 0, S0 + sc.sh_g, S0 + sc.sh_u, S0 + sc.sh_act, 0, 3};
+            PcMoeOps sh_act{0, 0, 0, S0 + sc.sh_g, S0 + sc.sh_u, S0 + sc.sh_act, 0, 3, 0, 0};
             vk::Ctx::dispatch(cb, pMoe, &sh_act, 4, nb, 1);
             if (nb == 1u) {
                 PcXmv xgu{S0 + sc.slot_addrs, xh_g, g_raw, 128, 32, off_g_tr, off_u_tr, 2048, 8 * 2048, 512, 8 * 512};
@@ -1740,28 +1851,28 @@ public:
 
             if (nb == 1u) emit_lin_in(cb, L.sh_down, S0 + sc.sh_act, S0 + sc.lin_xt);
             else emit_lin_in_nb(cb, nb, L.sh_down, S0 + sc.sh_act, S0 + sc.lin_xt);
-            PcMoeOps m1{m_base, S0 + sc.eid, S0 + sc.wt, g_raw, u_raw, S0 + sc.xh_d, m_slot, 1};
+            PcMoeOps m1{m_base, S0 + sc.eid, S0 + sc.wt, g_raw, u_raw, S0 + sc.xh_d, m_slot, 1, kh_dn, kh};
             vk::Ctx::dispatch(cb, pMoe, &m1, 32, nb, 1);
             vk::Ctx::barrier(cb);
 
             uint32_t ns_sd = (nb == 1u) ? emit_lin_xmv(cb, L.sh_down, S0 + sc.lin_xt, S0 + sc.lin_yt) : emit_lin_xmv_nb(cb, nb, L.sh_down, S0 + sc.lin_xt, S0 + sc.lin_yt);
             if (nb == 1u) {
                 PcXmv xd{S0 + sc.slot_addrs, S0 + sc.xh_d, S0 + sc.d_raw, 32, 128, off_d_tr, 0, 512, 0, 2048, 0};
-                vk::Ctx::dispatch(cb, xmv_pipe(kh), &xd, 64, 1, 8);
+                vk::Ctx::dispatch(cb, xmv_pipe(kh_dn), &xd, 64, 1, 8);
             } else {
                 PcXmvb xd{S0 + sc.slot_addrs, S0 + sc.xh_d, S0 + sc.d_raw, 32, 128, off_d_tr, 0, 512, 0, 2048, 0, 0, 0};
-                vk::Ctx::dispatch(cb, xmvb_pipe(kh, nb), &xd, 64, 1, 8u * nb);
+                vk::Ctx::dispatch(cb, xmvb_pipe(kh_dn, nb), &xd, 64, 1, 8u * nb);
             }
             vk::Ctx::barrier(cb);
 
             if (nb == 1u) emit_lin_out(cb, L.sh_down, S0 + sc.lin_yt, S0 + sc.sh_out, ns_sd);
             else emit_lin_out_nb(cb, nb, L.sh_down, S0 + sc.lin_yt, S0 + sc.sh_out, ns_sd);
             vk::Ctx::barrier(cb);
-            PcMoeOps m2{m_base, S0 + sc.eid, S0 + sc.wt, S0 + sc.d_raw, S0 + sc.sh_out, S0 + sc.block_out, m_slot, 2};
+            PcMoeOps m2{m_base, S0 + sc.eid, S0 + sc.wt, S0 + sc.d_raw, S0 + sc.sh_out, S0 + sc.block_out, m_slot, 2, kh_dn, kh};
             vk::Ctx::dispatch(cb, pMoe, &m2, 16, nb, 1);
             vk::Ctx::barrier(cb);
-            if (nb == 1u) emit_hc_inject(cb);
-            else emit_hc_inject_nb(cb, nb);
+            if (nb == 1u) emit_hc_inject(cb, l);
+            else emit_hc_inject_nb(cb, nb, l);
         }
         if (need_logits) {
             if (nb == 1u) {
@@ -1879,11 +1990,11 @@ public:
                     vk::Ctx::barrier(cb);
                     emit_exl3_lin_pf(cb, csz, L.o_proj, P0 + pf.gdn_z, P0 + pf.block_out, pf.dense_ents_dyn, ent_cur);
                 }
-                emit_hc_inject_pf(cb, csz, P0 + pf.hyper);
+                emit_hc_inject_pf(cb, csz, P0 + pf.hyper, l);
                 emit_hc_pre_pf(cb, csz, L.mlp_hc, true, P0 + pf.hyper);
                 if (has_pooled_layers) emit_moe_pf_hybrid(csz, l, L, ent_cur);
                 else emit_moe_pf(cb, csz, l, L, pf.dense_ents_dyn, ent_cur);
-                emit_hc_inject_pf(cb, csz, P0 + pf.hyper);
+                emit_hc_inject_pf(cb, csz, P0 + pf.hyper, l);
             }
             if (last && need_logits) {
                 VkMemoryBarrier cb2t{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
@@ -1973,13 +2084,8 @@ private:
         if (L.in_dim == 512  && L.out_dim == 2048) return 2;
         return 1;
     }
-    const vk::Pipeline& moe_pipe(uint32_t k2) const {
-        switch (k2) {
-            case 4: return pMoeK2;
-            case 5: return pMoeK25;
-            case 6: return pMoeK3;
-            default: throw std::runtime_error("unsupported MoE K2=" + std::to_string(k2));
-        }
+    const vk::Pipeline& moe_pipe(uint32_t /*k2*/) const {
+        return pMoeK25;
     }
     const vk::Pipeline& xl_pipe(uint32_t k2) const {
         switch (k2) {
@@ -2031,10 +2137,15 @@ private:
         vk::Ctx::barrier(c);
     }
 
-    void emit_hc_inject(VkCommandBuffer c) {
+    void emit_hc_inject(VkCommandBuffer c, uint32_t l = NUM_LAYERS) {
         const uint64_t S0 = scratch_buf.addr;
-        PcHc h3{S0 + sc.hyper, S0 + sc.block_out, S0 + sc.hc_inj, 0, 0, 3, 1e-6f};
-        vk::Ctx::dispatch(c, pHc, &h3, 8, 1, 1);
+        if (l < NUM_LAYERS && ablit_ptr[l] != 0ull) {
+            PcHc h6{S0 + sc.hyper, S0 + sc.block_out, S0 + sc.hc_inj, ablit_ptr[l], ablit_buf.addr, 6, 1e-6f, 1u};
+            vk::Ctx::dispatch(c, pHc, &h6, 1, 1, 1);
+        } else {
+            PcHc h3{S0 + sc.hyper, S0 + sc.block_out, S0 + sc.hc_inj, 0, 0, 3, 1e-6f};
+            vk::Ctx::dispatch(c, pHc, &h3, 8, 1, 1);
+        }
         vk::Ctx::barrier(c);
     }
 
@@ -2123,10 +2234,15 @@ private:
         vk::Ctx::barrier(c);
     }
 
-    void emit_hc_inject_nb(VkCommandBuffer c, uint32_t nb) {
+    void emit_hc_inject_nb(VkCommandBuffer c, uint32_t nb, uint32_t l = NUM_LAYERS) {
         const uint64_t S0 = scratch_buf.addr;
-        PcHc h3{S0 + sc.hyper, S0 + sc.block_out, S0 + sc.hc_inj, 0, 0, 3, 1e-6f, nb};
-        vk::Ctx::dispatch(c, pHc, &h3, 8, nb, 1);
+        if (l < NUM_LAYERS && ablit_ptr[l] != 0ull) {
+            PcHc h6{S0 + sc.hyper, S0 + sc.block_out, S0 + sc.hc_inj, ablit_ptr[l], ablit_buf.addr, 6, 1e-6f, nb};
+            vk::Ctx::dispatch(c, pHc, &h6, 1, nb, 1);
+        } else {
+            PcHc h3{S0 + sc.hyper, S0 + sc.block_out, S0 + sc.hc_inj, 0, 0, 3, 1e-6f, nb};
+            vk::Ctx::dispatch(c, pHc, &h3, 8, nb, 1);
+        }
         vk::Ctx::barrier(c);
     }
 
@@ -2276,7 +2392,7 @@ private:
                 vk::Ctx::barrier(cb);
                 emit_exl3_lin_nb(cb, nb, L.o_proj, S0 + sc.qsa_o, S0 + sc.block_out);
             }
-            emit_hc_inject_nb(cb, nb);
+            emit_hc_inject_nb(cb, nb, l);
             emit_hc_pre_nb(cb, nb, L.mlp_hc, true);
 
             const bool res = exp_resident[l];
@@ -2285,9 +2401,9 @@ private:
             const uint64_t xh_u  = S0 + sc.xh_gu + uint64_t(nb) * 8ull * 2048ull * 4ull;
             const uint64_t g_raw = S0 + sc.gu_raw;
             const uint64_t u_raw = S0 + sc.gu_raw + uint64_t(nb) * 8ull * 512ull * 4ull;
-            const uint32_t kh = exp_k2[l];
-            const uint32_t tbytes = 65536u * kh;
-            const uint32_t off_d_tr = 5124u, off_g_tr = 5124u + tbytes + 5124u, off_u_tr = off_g_tr + tbytes + 5124u;
+            const uint32_t kh = exp_k2[l], kh_dn = exp_k2_dn[l];
+            const uint32_t tb_dn = 65536u * kh_dn, tb_gu = 65536u * kh;
+            const uint32_t off_d_tr = 5124u, off_g_tr = 5124u + tb_dn + 5124u, off_u_tr = off_g_tr + tb_gu + 5124u;
 
             PcRouter pr0{S0 + sc.x_in, L.router_w, L.sh_gate_w, S0 + sc.eid, S0 + sc.wt, S0 + sc.slot_addrs, res ? exp_base[l] : 0ull, S0 + sc.router_logits, res ? exp_slot[l] : 0u, 0, nb};
             vk::Ctx::dispatch(cb, pRouter, &pr0, 257, 1, 1);
@@ -2320,32 +2436,32 @@ private:
             const uint32_t m_slot = res ? exp_slot[l] : 0u;
             emit_lin_out_nb(cb, nb, L.sh_gate, S0 + sc.lin_yt,  S0 + sc.sh_g, ns_sg);
             emit_lin_out_nb(cb, nb, L.sh_up,   S0 + sc.lin_yt2, S0 + sc.sh_u, ns_su);
-            PcMoeOps m0{m_base, S0 + sc.eid, S0 + sc.wt, S0 + sc.x_in, xh_g, xh_u, m_slot, 0};
+            PcMoeOps m0{m_base, S0 + sc.eid, S0 + sc.wt, S0 + sc.x_in, xh_g, xh_u, m_slot, 0, kh_dn, kh};
             vk::Ctx::dispatch(cb, pMoe, &m0, 128, nb, 1);
             vk::Ctx::barrier(cb);
 
-            PcMoeOps sh_act{0, 0, 0, S0 + sc.sh_g, S0 + sc.sh_u, S0 + sc.sh_act, 0, 3};
+            PcMoeOps sh_act{0, 0, 0, S0 + sc.sh_g, S0 + sc.sh_u, S0 + sc.sh_act, 0, 3, 0, 0};
             vk::Ctx::dispatch(cb, pMoe, &sh_act, 4, nb, 1);
             PcXmvb xgu{S0 + sc.slot_addrs, xh_g, g_raw, 128, 32, off_g_tr, off_u_tr, 2048, nb * 8u * 2048u, 512, nb * 8u * 512u, 0, 0};
             vk::Ctx::dispatch(cb, xmvb_pipe(kh, nb), &xgu, 16, 2, 8u * nb);
             vk::Ctx::barrier(cb);
 
             emit_lin_in_nb(cb, nb, L.sh_down, S0 + sc.sh_act, S0 + sc.lin_xt);
-            PcMoeOps m1{m_base, S0 + sc.eid, S0 + sc.wt, g_raw, u_raw, S0 + sc.xh_d, m_slot, 1};
+            PcMoeOps m1{m_base, S0 + sc.eid, S0 + sc.wt, g_raw, u_raw, S0 + sc.xh_d, m_slot, 1, kh_dn, kh};
             vk::Ctx::dispatch(cb, pMoe, &m1, 32, nb, 1);
             vk::Ctx::barrier(cb);
 
             uint32_t ns_sd = emit_lin_xmv_nb(cb, nb, L.sh_down, S0 + sc.lin_xt, S0 + sc.lin_yt);
             PcXmvb xd{S0 + sc.slot_addrs, S0 + sc.xh_d, S0 + sc.d_raw, 32, 128, off_d_tr, 0, 512, 0, 2048, 0, 0, 0};
-            vk::Ctx::dispatch(cb, xmvb_pipe(kh, nb), &xd, 64, 1, 8u * nb);
+            vk::Ctx::dispatch(cb, xmvb_pipe(kh_dn, nb), &xd, 64, 1, 8u * nb);
             vk::Ctx::barrier(cb);
 
             emit_lin_out_nb(cb, nb, L.sh_down, S0 + sc.lin_yt, S0 + sc.sh_out, ns_sd);
             vk::Ctx::barrier(cb);
-            PcMoeOps m2{m_base, S0 + sc.eid, S0 + sc.wt, S0 + sc.d_raw, S0 + sc.sh_out, S0 + sc.block_out, m_slot, 2};
+            PcMoeOps m2{m_base, S0 + sc.eid, S0 + sc.wt, S0 + sc.d_raw, S0 + sc.sh_out, S0 + sc.block_out, m_slot, 2, kh_dn, kh};
             vk::Ctx::dispatch(cb, pMoe, &m2, 16, nb, 1);
             vk::Ctx::barrier(cb);
-            emit_hc_inject_nb(cb, nb);
+            emit_hc_inject_nb(cb, nb, l);
         }
         if (need_logits) {
             emit_hc_pre_nb(cb, nb, final_hc, false);
@@ -2435,7 +2551,7 @@ private:
                 emit_exl3_lin_nb(c, nb, L.o_proj, S0 + sc.qsa_o, S0 + sc.block_out);
             }
 
-            emit_hc_inject_nb(c, nb);
+            emit_hc_inject_nb(c, nb, l);
             emit_hc_pre_nb(c, nb, L.mlp_hc, true);
 
             const auto& pMoe = moe_pipe(exp_k2[l]);
@@ -2443,11 +2559,11 @@ private:
             const uint64_t xh_u  = S0 + sc.xh_gu + uint64_t(nb) * 8ull * 2048ull * 4ull;
             const uint64_t g_raw = S0 + sc.gu_raw;
             const uint64_t u_raw = S0 + sc.gu_raw + uint64_t(nb) * 8ull * 512ull * 4ull;
-            const uint32_t kh = exp_k2[l];
-            const uint32_t tbytes = 65536u * kh;
+            const uint32_t kh = exp_k2[l], kh_dn = exp_k2_dn[l];
+            const uint32_t tb_dn = 65536u * kh_dn, tb_gu = 65536u * kh;
             const uint32_t off_d_tr = 5124u;
-            const uint32_t off_g_tr = 5124u + tbytes + 5124u;
-            const uint32_t off_u_tr = off_g_tr + tbytes + 5124u;
+            const uint32_t off_g_tr = 5124u + tb_dn + 5124u;
+            const uint32_t off_u_tr = off_g_tr + tb_gu + 5124u;
 
             PcRouter pr0{S0 + sc.x_in, L.router_w, L.sh_gate_w, S0 + sc.eid, S0 + sc.wt, S0 + sc.slot_addrs, exp_base[l], S0 + sc.router_logits, exp_slot[l], 0, nb};
             vk::Ctx::dispatch(c, pRouter, &pr0, 257, 1, 1);
@@ -2465,33 +2581,33 @@ private:
             vk::Ctx::dispatch(c, pRouter, &pr2, 1, 1, 1);
             emit_lin_out_nb(c, nb, L.sh_gate, S0 + sc.lin_yt,  S0 + sc.sh_g, ns_sg);
             emit_lin_out_nb(c, nb, L.sh_up,   S0 + sc.lin_yt2, S0 + sc.sh_u, ns_su);
-            PcMoeOps m0{exp_base[l], S0 + sc.eid, S0 + sc.wt, S0 + sc.x_in, xh_g, xh_u, exp_slot[l], 0};
+            PcMoeOps m0{exp_base[l], S0 + sc.eid, S0 + sc.wt, S0 + sc.x_in, xh_g, xh_u, exp_slot[l], 0, kh_dn, kh};
             vk::Ctx::dispatch(c, pMoe, &m0, 128, nb, 1);
             vk::Ctx::barrier(c);
 
-            PcMoeOps sh_act{0, 0, 0, S0 + sc.sh_g, S0 + sc.sh_u, S0 + sc.sh_act, 0, 3};
+            PcMoeOps sh_act{0, 0, 0, S0 + sc.sh_g, S0 + sc.sh_u, S0 + sc.sh_act, 0, 3, 0, 0};
             vk::Ctx::dispatch(c, pMoe, &sh_act, 4, nb, 1);
             PcXmvb xgu{S0 + sc.slot_addrs, xh_g, g_raw, 128, 32, off_g_tr, off_u_tr, 2048, nb * 8u * 2048u, 512, nb * 8u * 512u, 0, 0};
             vk::Ctx::dispatch(c, xmvb_pipe(kh, nb), &xgu, 16, 2, 8u * nb);
             vk::Ctx::barrier(c);
 
             emit_lin_in_nb(c, nb, L.sh_down, S0 + sc.sh_act, S0 + sc.lin_xt);
-            PcMoeOps m1{exp_base[l], S0 + sc.eid, S0 + sc.wt, g_raw, u_raw, S0 + sc.xh_d, exp_slot[l], 1};
+            PcMoeOps m1{exp_base[l], S0 + sc.eid, S0 + sc.wt, g_raw, u_raw, S0 + sc.xh_d, exp_slot[l], 1, kh_dn, kh};
             vk::Ctx::dispatch(c, pMoe, &m1, 32, nb, 1);
             vk::Ctx::barrier(c);
 
             uint32_t ns_sd = emit_lin_xmv_nb(c, nb, L.sh_down, S0 + sc.lin_xt, S0 + sc.lin_yt);
             PcXmvb xd{S0 + sc.slot_addrs, S0 + sc.xh_d, S0 + sc.d_raw, 32, 128, off_d_tr, 0, 512, 0, 2048, 0, 0, 0};
-            vk::Ctx::dispatch(c, xmvb_pipe(kh, nb), &xd, 64, 1, 8u * nb);
+            vk::Ctx::dispatch(c, xmvb_pipe(kh_dn, nb), &xd, 64, 1, 8u * nb);
             vk::Ctx::barrier(c);
 
             emit_lin_out_nb(c, nb, L.sh_down, S0 + sc.lin_yt, S0 + sc.sh_out, ns_sd);
             vk::Ctx::barrier(c);
-            PcMoeOps m2{exp_base[l], S0 + sc.eid, S0 + sc.wt, S0 + sc.d_raw, S0 + sc.sh_out, S0 + sc.block_out, exp_slot[l], 2};
+            PcMoeOps m2{exp_base[l], S0 + sc.eid, S0 + sc.wt, S0 + sc.d_raw, S0 + sc.sh_out, S0 + sc.block_out, exp_slot[l], 2, kh_dn, kh};
             vk::Ctx::dispatch(c, pMoe, &m2, 16, nb, 1);
             vk::Ctx::barrier(c);
 
-            emit_hc_inject_nb(c, nb);
+            emit_hc_inject_nb(c, nb, l);
         }
 
         if (need_logits) {
@@ -2527,10 +2643,15 @@ private:
             vk::Ctx::barrier(c);
         }
     }
-    void emit_hc_inject_pf(VkCommandBuffer c, uint32_t nb, uint64_t hyper_addr) {
+    void emit_hc_inject_pf(VkCommandBuffer c, uint32_t nb, uint64_t hyper_addr, uint32_t l = NUM_LAYERS) {
         const uint64_t P0 = pf_buf.addr;
-        PcHc h3{hyper_addr, P0 + pf.block_out, P0 + pf.hc_inj, 0, 0, 3, 1e-6f, nb};
-        vk::Ctx::dispatch(c, pHc, &h3, 8, nb, 1);
+        if (l < NUM_LAYERS && ablit_ptr[l] != 0ull) {
+            PcHc h6{hyper_addr, P0 + pf.block_out, P0 + pf.hc_inj, ablit_ptr[l], ablit_buf.addr, 6, 1e-6f, nb};
+            vk::Ctx::dispatch(c, pHc, &h6, 1, nb, 1);
+        } else {
+            PcHc h3{hyper_addr, P0 + pf.block_out, P0 + pf.hc_inj, 0, 0, 3, 1e-6f, nb};
+            vk::Ctx::dispatch(c, pHc, &h3, 8, nb, 1);
+        }
         vk::Ctx::barrier(c);
     }
     void emit_lin_in_pf(VkCommandBuffer c, uint32_t nb, const LinRef& L, uint64_t x_addr, uint64_t xt_addr) {
@@ -2609,7 +2730,7 @@ private:
     }
     void emit_moe_pf(VkCommandBuffer c, uint32_t nb, uint32_t l_idx, const LayerRef& L, uint64_t ents_off, uint32_t& ent_cur) {
         const uint64_t P0 = pf_buf.addr;
-        const uint32_t kh = exp_k2[l_idx];
+        const uint32_t kh = exp_k2[l_idx], kh_dn = exp_k2_dn[l_idx];
         const auto& pMoe = moe_pipe(kh);
         const uint32_t tot_pairs = nb * 8u;
         const uint32_t moe_pt    = (nb >= 256u) ? 64u : 16u;
@@ -2619,10 +2740,10 @@ private:
         const uint64_t g_raw = P0 + pf.gu_raw;
         const uint64_t u_raw = g_raw + uint64_t(tot_pairs) * 512ull * 4ull;
         const uint64_t d_raw = P0 + pf.xh_gu;  // aliases xh_gu safely after Stage D
-        const uint32_t tbytes = 65536u * kh;
+        const uint32_t tb_dn = 65536u * kh_dn, tb_gu = 65536u * kh;
         const uint32_t off_d_tr = 5124u;
-        const uint32_t off_g_tr = 5124u + tbytes + 5124u;
-        const uint32_t off_u_tr = off_g_tr + tbytes + 5124u;
+        const uint32_t off_g_tr = 5124u + tb_dn + 5124u;
+        const uint32_t off_u_tr = off_g_tr + tb_gu + 5124u;
 
         PcRouter pr0{P0 + pf.x_in, L.router_w, L.sh_gate_w, P0 + pf.eid, P0 + pf.wt, 0, exp_base[l_idx], P0 + pf.router_logits, exp_slot[l_idx], 0, nb};
         vk::Ctx::dispatch(c, pRouter, &pr0, 257, (nb + 15u) / 16u, 1);
@@ -2640,29 +2761,29 @@ private:
         vk::Ctx::dispatch(c, pMoeGrp, &mg, 1, 1, 1);
         emit_lin_out_pf(c, nb, L.sh_gate, P0 + pf.lin_yt,  P0 + pf.sh_g);
         emit_lin_out_pf(c, nb, L.sh_up,   P0 + pf.lin_yt2, P0 + pf.sh_u);
-        PcMoeOps m0{exp_base[l_idx], P0 + pf.eid, P0 + pf.wt, P0 + pf.x_in, xh_g, xh_u, exp_slot[l_idx], 0};
+        PcMoeOps m0{exp_base[l_idx], P0 + pf.eid, P0 + pf.wt, P0 + pf.x_in, xh_g, xh_u, exp_slot[l_idx], 0, kh_dn, kh};
         vk::Ctx::dispatch(c, pMoe, &m0, 128, nb, 1);
         vk::Ctx::barrier(c);
 
-        PcMoeOps sh_act{0, 0, 0, P0 + pf.sh_g, P0 + pf.sh_u, P0 + pf.sh_act, 0, 3};
+        PcMoeOps sh_act{0, 0, 0, P0 + pf.sh_g, P0 + pf.sh_u, P0 + pf.sh_act, 0, 3, 0, 0};
         vk::Ctx::dispatch(c, pMoe, &sh_act, 4, nb, 1);
         PcXl xgu{P0 + pf.moe_ents, xh_g, g_raw, P0 + pf.moe_plist, 128u, 32u, off_g_tr, off_u_tr, tot_pairs * 2048u, tot_pairs * 512u, 2048u * 4u, 512u * 4u};
         vk::Ctx::dispatch(c, (moe_pt == 64u) ? xl_pipe(kh) : xl16_pipe(kh), &xgu, 4, 2, max_ents);
         vk::Ctx::barrier(c);
 
         emit_lin_in_pf(c, nb, L.sh_down, P0 + pf.sh_act, P0 + pf.lin_xt);
-        PcMoeOps m1{exp_base[l_idx], P0 + pf.eid, P0 + pf.wt, g_raw, u_raw, P0 + pf.xh_d, exp_slot[l_idx], 1};
+        PcMoeOps m1{exp_base[l_idx], P0 + pf.eid, P0 + pf.wt, g_raw, u_raw, P0 + pf.xh_d, exp_slot[l_idx], 1, kh_dn, kh};
         vk::Ctx::dispatch(c, pMoe, &m1, 32, nb, 1);
         vk::Ctx::barrier(c);
 
         emit_lin_xl_pf(c, nb, L.sh_down, P0 + pf.lin_xt, P0 + pf.lin_yt, ents_off, ent_cur);
         PcXl xd{P0 + pf.moe_ents, P0 + pf.xh_d, d_raw, P0 + pf.moe_plist, 32u, 128u, off_d_tr, 0u, 0u, 0u, 512u * 4u, 2048u * 4u};
-        vk::Ctx::dispatch(c, (moe_pt == 64u) ? xl_pipe(kh) : xl16_pipe(kh), &xd, 16, 1, max_ents);
+        vk::Ctx::dispatch(c, (moe_pt == 64u) ? xl_pipe(kh_dn) : xl16_pipe(kh_dn), &xd, 16, 1, max_ents);
         vk::Ctx::barrier(c);
 
         emit_lin_out_pf(c, nb, L.sh_down, P0 + pf.lin_yt, P0 + pf.sh_out);
         vk::Ctx::barrier(c);
-        PcMoeOps m2{exp_base[l_idx], P0 + pf.eid, P0 + pf.wt, d_raw, P0 + pf.sh_out, P0 + pf.block_out, exp_slot[l_idx], 2};
+        PcMoeOps m2{exp_base[l_idx], P0 + pf.eid, P0 + pf.wt, d_raw, P0 + pf.sh_out, P0 + pf.block_out, exp_slot[l_idx], 2, kh_dn, kh};
         vk::Ctx::dispatch(c, pMoe, &m2, 16, nb, 1);
         vk::Ctx::barrier(c);
     }
@@ -2674,7 +2795,7 @@ private:
         }
         const uint64_t P0 = pf_buf.addr;
         auto* pbase = static_cast<uint8_t*>(pf_buf.map);
-        const uint32_t kh = exp_k2[l_idx];
+        const uint32_t kh = exp_k2[l_idx], kh_dn = exp_k2_dn[l_idx];
         const auto& pMoe = moe_pipe(kh);
         const uint32_t tot_pairs = nb * 8u;
         const uint32_t moe_pt    = (nb >= 256u) ? 64u : 16u;
@@ -2684,10 +2805,10 @@ private:
         const uint64_t g_raw = P0 + pf.gu_raw;
         const uint64_t u_raw = g_raw + uint64_t(tot_pairs) * 512ull * 4ull;
         const uint64_t d_raw = P0 + pf.xh_gu;
-        const uint32_t tbytes = 65536u * kh;
+        const uint32_t tb_dn = 65536u * kh_dn, tb_gu = 65536u * kh;
         const uint32_t off_d_tr = 5124u;
-        const uint32_t off_g_tr = 5124u + tbytes + 5124u;
-        const uint32_t off_u_tr = off_g_tr + tbytes + 5124u;
+        const uint32_t off_g_tr = 5124u + tb_dn + 5124u;
+        const uint32_t off_u_tr = off_g_tr + tb_gu + 5124u;
 
         PcRouter pr0{P0 + pf.x_in, L.router_w, L.sh_gate_w, P0 + pf.eid, P0 + pf.wt, 0, 0, P0 + pf.router_logits, 0, 0, nb};
         vk::Ctx::dispatch(cb, pRouter, &pr0, 257, (nb + 15u) / 16u, 1);
@@ -2717,29 +2838,29 @@ private:
         vk::Ctx::dispatch(cb, pMoeGrp, &mg, 1, 1, 1);
         emit_lin_out_pf(cb, nb, L.sh_gate, P0 + pf.lin_yt,  P0 + pf.sh_g);
         emit_lin_out_pf(cb, nb, L.sh_up,   P0 + pf.lin_yt2, P0 + pf.sh_u);
-        PcMoeOps m0{P0 + pf.eid_slots, P0 + pf.eid, P0 + pf.wt, P0 + pf.x_in, xh_g, xh_u, 0u, 0};
+        PcMoeOps m0{P0 + pf.eid_slots, P0 + pf.eid, P0 + pf.wt, P0 + pf.x_in, xh_g, xh_u, 0u, 0, kh_dn, kh};
         vk::Ctx::dispatch(cb, pMoe, &m0, 128, nb, 1);
         vk::Ctx::barrier(cb);
 
-        PcMoeOps sh_act{0, 0, 0, P0 + pf.sh_g, P0 + pf.sh_u, P0 + pf.sh_act, 0, 3};
+        PcMoeOps sh_act{0, 0, 0, P0 + pf.sh_g, P0 + pf.sh_u, P0 + pf.sh_act, 0, 3, 0, 0};
         vk::Ctx::dispatch(cb, pMoe, &sh_act, 4, nb, 1);
         PcXl xgu{P0 + pf.moe_ents, xh_g, g_raw, P0 + pf.moe_plist, 128u, 32u, off_g_tr, off_u_tr, tot_pairs * 2048u, tot_pairs * 512u, 2048u * 4u, 512u * 4u};
         vk::Ctx::dispatch(cb, (moe_pt == 64u) ? xl_pipe(kh) : xl16_pipe(kh), &xgu, 4, 2, max_ents);
         vk::Ctx::barrier(cb);
 
         emit_lin_in_pf(cb, nb, L.sh_down, P0 + pf.sh_act, P0 + pf.lin_xt);
-        PcMoeOps m1{P0 + pf.eid_slots, P0 + pf.eid, P0 + pf.wt, g_raw, u_raw, P0 + pf.xh_d, 0u, 1};
+        PcMoeOps m1{P0 + pf.eid_slots, P0 + pf.eid, P0 + pf.wt, g_raw, u_raw, P0 + pf.xh_d, 0u, 1, kh_dn, kh};
         vk::Ctx::dispatch(cb, pMoe, &m1, 32, nb, 1);
         vk::Ctx::barrier(cb);
 
         emit_lin_xl_pf(cb, nb, L.sh_down, P0 + pf.lin_xt, P0 + pf.lin_yt, pf.dense_ents_dyn, ent_cur);
         PcXl xd{P0 + pf.moe_ents, P0 + pf.xh_d, d_raw, P0 + pf.moe_plist, 32u, 128u, off_d_tr, 0u, 0u, 0u, 512u * 4u, 2048u * 4u};
-        vk::Ctx::dispatch(cb, (moe_pt == 64u) ? xl_pipe(kh) : xl16_pipe(kh), &xd, 16, 1, max_ents);
+        vk::Ctx::dispatch(cb, (moe_pt == 64u) ? xl_pipe(kh_dn) : xl16_pipe(kh_dn), &xd, 16, 1, max_ents);
         vk::Ctx::barrier(cb);
 
         emit_lin_out_pf(cb, nb, L.sh_down, P0 + pf.lin_yt, P0 + pf.sh_out);
         vk::Ctx::barrier(cb);
-        PcMoeOps m2{P0 + pf.eid_slots, P0 + pf.eid, P0 + pf.wt, d_raw, P0 + pf.sh_out, P0 + pf.block_out, 0u, 2};
+        PcMoeOps m2{P0 + pf.eid_slots, P0 + pf.eid, P0 + pf.wt, d_raw, P0 + pf.sh_out, P0 + pf.block_out, 0u, 2, kh_dn, kh};
         vk::Ctx::dispatch(cb, pMoe, &m2, 16, nb, 1);
         vk::Ctx::barrier(cb);
     }
@@ -2797,10 +2918,10 @@ private:
                 vk::Ctx::barrier(cb);
                 emit_exl3_lin_pf(cb, nb, L.o_proj, P0 + pf.gdn_z, P0 + pf.block_out, pf.dense_ents_dyn, ent_cur);
             }
-            emit_hc_inject_pf(cb, nb, P0 + pf.hyper);
+            emit_hc_inject_pf(cb, nb, P0 + pf.hyper, l);
             emit_hc_pre_pf(cb, nb, L.mlp_hc, true, P0 + pf.hyper);
             emit_moe_pf_hybrid(nb, l, L, ent_cur);
-            emit_hc_inject_pf(cb, nb, P0 + pf.hyper);
+            emit_hc_inject_pf(cb, nb, P0 + pf.hyper, l);
         }
 
         VkMemoryBarrier cb2t{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
@@ -2908,10 +3029,10 @@ private:
                 emit_exl3_lin_pf(c, nb, L.o_proj, P0 + pf.gdn_z, P0 + pf.block_out, ents_off, ent_cur);
             }
 
-            emit_hc_inject_pf(c, nb, P0 + pf.hyper);
+            emit_hc_inject_pf(c, nb, P0 + pf.hyper, l);
             emit_hc_pre_pf(c, nb, L.mlp_hc, true, P0 + pf.hyper);
             emit_moe_pf(c, nb, l, L, ents_off, ent_cur);
-            emit_hc_inject_pf(c, nb, P0 + pf.hyper);
+            emit_hc_inject_pf(c, nb, P0 + pf.hyper, l);
         }
 
         // Copy last token's 4-stream hyper state to scratch_buf[sc.hyper] for logits & subsequent MTP decode
@@ -3249,12 +3370,22 @@ private:
         std::array<uint32_t, NUM_LAYERS + 1> file_slot{};
         uint32_t max_slot = 0;
         uint64_t all_exp_bytes = 0;
-        uint32_t l, k2, slot, span;
+        uint32_t l, slot, span;
         uint64_t base;
-        while (tf >> l >> k2 >> slot >> base >> span) {
+        std::string k2s;
+        while (tf >> l >> k2s >> slot >> base >> span) {
             if (l >= n_layers) continue;
+            uint32_t k_gu = 0, k_dn = 0;
+            const auto col = k2s.find(':');
+            if (col != std::string::npos) {
+                k_gu = uint32_t(std::stoul(k2s.substr(0, col)));
+                k_dn = uint32_t(std::stoul(k2s.substr(col + 1)));
+            } else {
+                k_gu = k_dn = uint32_t(std::stoul(k2s));
+            }
             exp_slot[l] = slot;
-            exp_k2[l] = k2;
+            exp_k2[l] = k_gu;
+            exp_k2_dn[l] = k_dn;
             file_base[l] = base;
             file_slot[l] = slot;
             if (slot > max_slot) max_slot = slot;
@@ -3483,7 +3614,7 @@ private:
             const uint64_t gpu_recl_kib  = meminfo_kib("GPUReclaim:");
             const uint64_t cma_kib       = meminfo_kib("CmaFree:");
             const uint64_t avail_kib     = mem_avail_kib + gpu_recl_kib;
-            const uint64_t res_kib       = 256ull * 1024ull;
+            const uint64_t res_kib       = 384ull * 1024ull;
             usable_b = (avail_kib > cma_kib + res_kib) ? ((avail_kib - cma_kib - res_kib) * 1024ull) : 0ull;
         }
         if (opt.kv_store.empty()) {

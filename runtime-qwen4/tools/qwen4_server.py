@@ -6,6 +6,8 @@ import argparse
 import array
 import bisect
 import ctypes
+import gc
+import hashlib
 import json
 import math
 import os
@@ -21,7 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import jinja2
 from tokenizers import Tokenizer
 
-from qwen4_vision import prepare_multimodal_inputs
+from qwen4_vision import IMAGE_PAD_ID, VIDEO_PAD_ID, collect_visual_refs, prepare_multimodal_inputs
 
 STOP_IDS = [248046, 248044]   # Qwen4-35B-A3B eos_token_id
 IM_START = "<|im_start|>"
@@ -35,7 +37,16 @@ except OSError:
     _LIBC = None
 
 
+def _unlink_quiet(path):
+    if path:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
 def _trim_heap():
+    gc.collect()
     if _LIBC is not None:
         try:
             _LIBC.malloc_trim(0)
@@ -73,7 +84,12 @@ class Engine:
         self.last = {}
         self.totals = {"requests": 0, "prompt_tokens": 0, "reused_tokens": 0, "gen_tokens": 0, "gen_s": 0.0, "prefill_s": 0.0}
         self._slot_seq = [[] for _ in range(max(1, self.max_batch))]
+        self._live_prompt_ids = None
         self._slot_meta = [{"slot": i, "active": False, "pos": 0, "prompt": 0, "gen": 0, "reused": 0, "tps": 0.0, "last_used": 0.0} for i in range(max(1, self.max_batch))]
+        self.ablit_avail = bool(int(self.info.get("ablit_avail", "0") or 0))
+        self.ablit_enabled = bool(int(self.info.get("ablit", "0") or 0))
+        self.ablit_scale = float(self.info.get("ablit_scale", "0") or 0.0)
+        self.ablit_layers = int(self.info.get("ablit_layers", "0") or 0)
         self._active_batch = 0
         self._l2_hits = 0
         self._cond = threading.Condition()
@@ -102,6 +118,48 @@ class Engine:
             except ValueError:
                 pass
 
+    def ablit_status(self):
+        return {
+            "available": self.ablit_avail,
+            "enabled": self.ablit_enabled,
+            "scale": round(self.ablit_scale, 3),
+            "layers": self.ablit_layers,
+        }
+
+    def set_ablit(self, enabled, scale=None):
+        if not self.ablit_avail:
+            return False, "Uncensored abliteration weights are not loaded on this engine.", 404
+        sc = (1.0 if enabled else 0.0) if scale is None else max(0.0, min(2.0, float(scale)))
+        with self._cond:
+            if self._busy or self._pending:
+                return False, "Cannot toggle uncensored mode while a request is active or queued.", 409
+            self._busy = True
+        try:
+            with self.lock:
+                self._send(f"A scale={sc:.4f}")
+                resp = self.p.stdout.readline().strip()
+                parts = resp.split()
+                if not parts or parts[0] != "A":
+                    return False, f"Unexpected engine response: {resp}", 500
+                kv = dict(x.split("=", 1) for x in parts[1:] if "=" in x)
+                if kv.get("ok") != "1":
+                    err = kv.get("err", "failed")
+                    return False, f"Engine rejected toggle ({err})", 409 if err == "busy" else 400
+                self.ablit_enabled = bool(int(kv.get("enabled", "0") or 0))
+                self.ablit_scale = float(kv.get("scale", "0") or 0.0)
+                self.ablit_layers = int(kv.get("layers", self.ablit_layers) or self.ablit_layers)
+                self.info["ablit"] = "1" if self.ablit_enabled else "0"
+                self.info["ablit_scale"] = f"{self.ablit_scale:.2f}"
+                self._slot_seq = [[] for _ in range(max(1, self.max_batch))]
+                self._live_prompt_ids = None
+                for m in self._slot_meta:
+                    m.update({"active": False, "pos": 0, "prompt": 0, "gen": 0, "reused": 0, "tps": 0.0})
+                return True, self.ablit_status(), 200
+        finally:
+            with self._cond:
+                self._busy = False
+                self._cond.notify_all()
+
     def batch_status(self):
         return {
             "active": self._active_batch,
@@ -116,6 +174,10 @@ class Engine:
         return (f"n={max_new} t={f('temperature', 1.0)} p={f('top_p', 0.95)} k={f('top_k', 20)} m={f('min_p', 0)} "
                 f"r={f('repetition_penalty', 1.0)} pp={f('presence_penalty', 0.0)} fp={f('frequency_penalty', 0.0)} "
                 f"s={f('seed', 0)} stop={','.join(map(str, STOP_IDS))} ids={','.join(map(str, ids))}")
+
+    def has_live_prompt(self, ids):
+        live = self._live_prompt_ids
+        return live is not None and len(live) == len(ids) and live == ids
 
     def _run_single(self, req):
         if req["vis_path"]:
@@ -134,6 +196,7 @@ class Engine:
         self._active_batch = 1
         m0 = self._slot_meta[0]
         m0.update({"active": True, "pos": len(req["ids"]), "prompt": len(req["ids"]), "gen": 0, "last_used": time.time()})
+        self._live_prompt_ids = None
         self._send("G " + self._fmt_params(req["ids"], req["max_new"], req["sp"]))
         sent_cancel = False
         try:
@@ -158,6 +221,8 @@ class Engine:
                 elif parts[0] == "D":
                     st = dict(kv.split("=", 1) for kv in parts[1:])
                     self._record_done(st)
+                    if not sent_cancel and st.get("reason") in ("stop", "length"):
+                        self._live_prompt_ids = array.array("i", req["ids"])
                     m0["reused"] = int(st.get("reused", 0))
                     m0["tps"] = float(st.get("tps", 0))
                     req["q"].put(("D", st))
@@ -258,7 +323,9 @@ class Engine:
         return False
 
     def _batch_eligible(self, req):
-        return self.max_batch >= 2 and self.slot_ctx > 0 and not req["vis_path"] and len(req["ids"]) < self.slot_ctx
+        return (self.max_batch >= 2 and self.slot_ctx > 0 and not req["vis_path"]
+                and len(req["ids"]) < self.slot_ctx
+                and IMAGE_PAD_ID not in req["ids"] and VIDEO_PAD_ID not in req["ids"])
 
     def _sched_loop(self):
         active = {}
@@ -274,6 +341,11 @@ class Engine:
                     while i < len(self._pending):
                         if self._pending[i]["cancelled"]():
                             dead = self._pending.pop(i)
+                            if dead.get("vis_path"):
+                                try:
+                                    os.unlink(dead["vis_path"])
+                                except OSError:
+                                    pass
                             dead["q"].put(("D", {"reason": "cancel"}))
                             continue
                         i += 1
@@ -300,6 +372,7 @@ class Engine:
                 continue
 
             with self.lock:
+                self._live_prompt_ids = None
                 free_q = []
                 # Cancel any dropped active slots
                 for s in list(active.keys()):
@@ -314,6 +387,11 @@ class Engine:
                         while i < len(self._pending):
                             if self._pending[i]["cancelled"]():
                                 dead = self._pending.pop(i)
+                                if dead.get("vis_path"):
+                                    try:
+                                        os.unlink(dead["vis_path"])
+                                    except OSError:
+                                        pass
                                 dead["q"].put(("D", {"reason": "cancel"}))
                                 continue
                             if self._batch_eligible(self._pending[i]):
@@ -914,7 +992,7 @@ def _extract_stops(body):
 
 class EncCache:
     """Incremental tokenization: reuse cached token IDs up to the longest shared <|im_start|> boundary."""
-    def __init__(self, tok, n=4):
+    def __init__(self, tok, n=2):
         self.tok = tok
         self.im_start_id = tok.token_to_id(IM_START)
         self.n = n
@@ -983,7 +1061,17 @@ class TurnStore:
             return "".join(p.get("text", "") for p in c if isinstance(p, dict) and p.get("type") in ("text", "input_text", "output_text")).strip()
         return ""
 
-    def splice(self, msgs, tools, effort, text):
+    @staticmethod
+    def _media_sig(msgs):
+        imgs, vids = collect_visual_refs(msgs)
+        if not imgs and not vids:
+            return []
+        def _h(r):
+            b = (r if isinstance(r, str) else json.dumps(r, sort_keys=True, ensure_ascii=False)).encode("utf-8", "replace")
+            return hashlib.sha256(b).hexdigest()[:16]
+        return [f"i:{_h(r)}" for r in imgs] + [f"v:{_h(r)}" for r in vids]
+
+    def splice(self, msgs, tools, effort, text, has_vis=False, live_match=None):
         with self.lock:
             turns = list(self.turns)
         for c in reversed(turns):
@@ -994,6 +1082,11 @@ class TurnStore:
             if not isinstance(m, dict) or m.get("role") != "assistant" or self._msg_text(m) != c["content"]:
                 continue
             if [((tc.get("function") or tc).get("name")) for tc in (m.get("tool_calls") or [])] != c["calls"]:
+                continue
+            c_sig = c.get("media_sig") or []
+            if self._media_sig(msgs[:n + 1]) != c_sig:
+                continue
+            if c_sig and (live_match is None or not live_match(c["ids"])):
                 continue
             try:
                 upto = self.tpl.render(msgs[:n + 1], tools=tools, reasoning_effort=effort, add_generation_prompt=False)
@@ -1012,10 +1105,14 @@ class TurnStore:
             else:
                 close = [self.im_end_id] + self.nl_ids
             rest = self.tok.encode(tail, add_special_tokens=False).ids
-            return list(c["ids"]) + gen + close + rest, "splice"
-        return None, "render"
+            vis_path = None
+            if has_vis and self._media_sig(msgs[n + 1:]):
+                rest, vis_path = prepare_multimodal_inputs(msgs[n + 1:], self.tok, rest)
+            return list(c["ids"]) + gen + close + rest, vis_path, "splice"
+        return None, None, "render"
 
-    def remember(self, text, ids, gen_ids, n_msgs, content, calls):
+    def remember(self, text, ids, gen_ids, n_msgs, content, calls, msgs=None, media_sig=None):
+        sig = list(media_sig) if media_sig is not None else (self._media_sig(msgs) if msgs is not None else [])
         turn = {
             "text": text,
             "ids": array.array("i", ids),
@@ -1023,10 +1120,11 @@ class TurnStore:
             "n": n_msgs,
             "content": (content or "").strip(),
             "calls": list(calls),
+            "media_sig": sig,
         }
         with self.lock:
             self.turns.append(turn)
-            del self.turns[:-8]
+            del self.turns[:-4]
         self._save(turn)
 
     def _save(self, turn):
@@ -1048,7 +1146,7 @@ class TurnStore:
         d = self.turns_dir
         if not d or not os.path.isdir(d):
             return
-        for x in sorted(x for x in os.listdir(d) if x.endswith(".json"))[-8:]:
+        for x in sorted(x for x in os.listdir(d) if x.endswith(".json"))[-4:]:
             try:
                 with open(os.path.join(d, x), encoding="utf-8") as f:
                     t = json.load(f)
@@ -1143,6 +1241,7 @@ def make_handler(eng, tok, tpl, enc, turns):
                     "mode": eng.info.get("mode", "resident"),
                     "mtp": int(eng.info.get("mtp", 0) or 0),
                     "vision": int(eng.info.get("vision", 0) or 0),
+                    "ablit": eng.ablit_status(),
                     "batch": eng.batch_status(),
                     "engine": eng.info,
                 })
@@ -1154,7 +1253,9 @@ def make_handler(eng, tok, tpl, enc, turns):
             if p == "/metrics":
                 t = dict(eng.totals)
                 t["gen_tps"] = round(t["gen_tokens"] / t["gen_s"], 2) if t["gen_s"] > 0 else 0
-                return self._json(200, {"totals": t, "last": eng.last, "batch": eng.batch_status(), "engine": eng.info_nowait(), "info": eng.info, "args": eng.args})
+                return self._json(200, {"totals": t, "last": eng.last, "batch": eng.batch_status(), "ablit": eng.ablit_status(), "engine": eng.info_nowait(), "info": eng.info, "args": eng.args})
+            if p == "/api/ablit":
+                return self._json(200, {"ok": True, **eng.ablit_status()})
             return self._err(404, f"no route {p}", "not_found_error", "not_found")
 
         def do_HEAD(self):
@@ -1261,15 +1362,15 @@ def make_handler(eng, tok, tpl, enc, turns):
             vis_path = None
             ids = None
             prompt_from = "render"
-            if prefill is None and not has_media:
-                ids, prompt_from = turns.splice(msgs, tools, eff, prompt)
+            if prefill is None:
+                ids, vis_path, prompt_from = turns.splice(msgs, tools, eff, prompt, has_vis=has_vis, live_match=eng.has_live_prompt)
             if ids is None:
                 ids = enc.encode(prompt)
                 if has_vis and has_media:
                     ids, vis_path = prepare_multimodal_inputs(msgs, tok, ids)
             return prompt, ids, vis_path, tools, eff, prompt_from
 
-        def _check_ctx_and_max(self, ids, raw_max, default_max=65536):
+        def _check_ctx_and_max(self, ids, raw_max, default_max=131072):
             if not ids:
                 raise ValueError("empty prompt")
             max_ctx = int(eng.info.get("max_ctx", eng.args["max_ctx"]) or 8192)
@@ -1325,6 +1426,18 @@ def make_handler(eng, tok, tpl, enc, turns):
                     return self._handle_count_tokens(body)
                 if p == "/v1/responses":
                     return self._handle_responses(body)
+                if p == "/api/ablit":
+                    scale = body.get("scale", None)
+                    if "enabled" in body:
+                        enabled = bool(body.get("enabled"))
+                    elif scale is not None:
+                        enabled = float(scale) != 0.0
+                    else:
+                        enabled = not eng.ablit_enabled
+                    ok, res, code = eng.set_ablit(enabled, scale)
+                    if ok:
+                        return self._json(200, {"ok": True, **res})
+                    return self._json(code, {"ok": False, "error": res, **eng.ablit_status()})
                 return self._err(404, f"no route {p}", "not_found_error", "not_found")
             except (ValueError, KeyError, TypeError) as e:
                 if self._started:
@@ -1349,7 +1462,7 @@ def make_handler(eng, tok, tpl, enc, turns):
             if not isinstance(raw_prompt, str):
                 raise ValueError("prompt must be a string")
             ids = tok.encode(raw_prompt, add_special_tokens=False).ids
-            max_toks = self._check_ctx_and_max(ids, body.get("max_tokens"), default_max=65536)
+            max_toks = self._check_ctx_and_max(ids, body.get("max_tokens"), default_max=131072)
             sp = _sanitize_sampling(body)
             stops = _extract_stops(body)
             stream = bool(body.get("stream", False))
@@ -1397,11 +1510,19 @@ def make_handler(eng, tok, tpl, enc, turns):
                 raise ValueError("messages: at least one message is required")
             effort = _resolve_effort(body)
             prompt, ids, vis_path, tools, effort, prompt_from = self._prepare_chat_prompt(msgs, body.get("tools"), effort, body.get("tool_choice"))
-            max_toks = self._check_ctx_and_max(ids, body.get("max_completion_tokens") or body.get("max_tokens"), default_max=65536)
-            sp = _sanitize_sampling(body)
-            stops = _extract_stops(body)
-            stream = bool(body.get("stream", False))
-            include_usage = bool((body.get("stream_options") or {}).get("include_usage", False))
+            n_msgs, media_sig = len(msgs), turns._media_sig(msgs)
+            try:
+                max_toks = self._check_ctx_and_max(ids, body.get("max_completion_tokens") or body.get("max_tokens"), default_max=131072)
+                sp, stops = _sanitize_sampling(body), _extract_stops(body)
+                stream = bool(body.get("stream", False))
+                include_usage = bool((body.get("stream_options") or {}).get("include_usage", False))
+            except Exception:
+                _unlink_quiet(vis_path)
+                raise
+            msgs = None
+            body.clear()
+            if media_sig:
+                _trim_heap()
             cid = "chatcmpl-" + uuid.uuid4().hex[:12]
             created = int(time.time())
             dropped = [False]
@@ -1444,8 +1565,8 @@ def make_handler(eng, tok, tpl, enc, turns):
                     d_obj = {"tool_calls": [val]} if field == "tool_call" else {field: val}
                     self._sse({"id": cid, "object": "chat.completion.chunk", "created": created, "model": MODEL_NAME,
                                "choices": [{"index": 0, "delta": d_obj, "finish_reason": None}]})
-                if not dropped[0] and not stop_hit[0] and not vis_path and raw_gen_ids:
-                    turns.remember(prompt, ids, raw_gen_ids, len(msgs), "".join(content_parts), tc_names)
+                if not dropped[0] and not stop_hit[0] and raw_gen_ids:
+                    turns.remember(prompt, ids, raw_gen_ids, n_msgs, "".join(content_parts), tc_names, media_sig=media_sig)
                 fin = "tool_calls" if splitter.tc_idx > 0 else ("stop" if stop_hit[0] else req_stats.get("reason", "stop"))
                 self._sse({"id": cid, "object": "chat.completion.chunk", "created": created, "model": MODEL_NAME,
                            "choices": [{"index": 0, "delta": {}, "finish_reason": fin}]})
@@ -1467,8 +1588,8 @@ def make_handler(eng, tok, tpl, enc, turns):
                         tcalls[-1]["function"]["arguments"] += val["function"].get("arguments", "")
                 else:
                     content.append(val)
-            if not dropped[0] and not stop_hit[0] and not vis_path and raw_gen_ids:
-                turns.remember(prompt, ids, raw_gen_ids, len(msgs), "".join(content), [tc["function"]["name"] for tc in tcalls])
+            if not dropped[0] and not stop_hit[0] and raw_gen_ids:
+                turns.remember(prompt, ids, raw_gen_ids, n_msgs, "".join(content), [tc["function"]["name"] for tc in tcalls], media_sig=media_sig)
             reas_toks = len(tok.encode("".join(reasoning), add_special_tokens=False).ids) if reasoning else 0
             msg = {"role": "assistant", "content": "".join(content) or (None if tcalls else "")}
             if reasoning:
@@ -1504,11 +1625,19 @@ def make_handler(eng, tok, tpl, enc, turns):
                     msgs = msgs[:-1]
             effort = _resolve_effort(body)
             prompt, ids, vis_path, tools, effort, prompt_from = self._prepare_chat_prompt(msgs, tools, effort, body.get("tool_choice"), prefill=prefill)
-            max_toks = self._check_ctx_and_max(ids, body.get("max_tokens"), default_max=65536)
-            sp = _sanitize_sampling(body)
-            stops = _extract_stops(body)
-            stream = bool(body.get("stream", False))
-            model_out = body.get("model") or MODEL_NAME
+            n_msgs, media_sig = len(msgs), turns._media_sig(msgs)
+            try:
+                max_toks = self._check_ctx_and_max(ids, body.get("max_tokens"), default_max=131072)
+                sp, stops = _sanitize_sampling(body), _extract_stops(body)
+                stream = bool(body.get("stream", False))
+                model_out = body.get("model") or MODEL_NAME
+            except Exception:
+                _unlink_quiet(vis_path)
+                raise
+            msgs = None
+            body.clear()
+            if media_sig:
+                _trim_heap()
             rid = "msg_" + uuid.uuid4().hex[:20]
             dropped = [False]
             req_stats = {}
@@ -1576,8 +1705,8 @@ def make_handler(eng, tok, tpl, enc, turns):
                             dropped[0] = True
                 for field, val in splitter.flush():
                     emit_ev(field, val)
-                if prefill is None and not dropped[0] and not stop_hit[0] and not vis_path and raw_gen_ids:
-                    turns.remember(prompt, ids, raw_gen_ids, len(msgs), "".join(content_parts), tc_names)
+                if prefill is None and not dropped[0] and not stop_hit[0] and raw_gen_ids:
+                    turns.remember(prompt, ids, raw_gen_ids, n_msgs, "".join(content_parts), tc_names, media_sig=media_sig)
                 if ab["idx"] < 0:
                     a_open("text")
                 a_open(None)
@@ -1610,8 +1739,8 @@ def make_handler(eng, tok, tpl, enc, turns):
                     content.append(val)
             reas_str = "".join(reasoning)
             cont_str = "".join(content)
-            if prefill is None and not dropped[0] and not stop_hit[0] and not vis_path and raw_gen_ids:
-                turns.remember(prompt, ids, raw_gen_ids, len(msgs), cont_str, [tc["name"] for tc in tcalls])
+            if prefill is None and not dropped[0] and not stop_hit[0] and raw_gen_ids:
+                turns.remember(prompt, ids, raw_gen_ids, n_msgs, cont_str, [tc["name"] for tc in tcalls], media_sig=media_sig)
             reas_toks = len(tok.encode(reas_str, add_special_tokens=False).ids) if reas_str else 0
             blocks = []
             if reas_str:
@@ -1644,10 +1773,18 @@ def make_handler(eng, tok, tpl, enc, turns):
             msgs, tools = _responses_to_messages(body)
             effort = _resolve_effort(body)
             prompt, ids, vis_path, tools, effort, prompt_from = self._prepare_chat_prompt(msgs, tools, effort, body.get("tool_choice"))
-            max_toks = self._check_ctx_and_max(ids, body.get("max_output_tokens") or body.get("max_tokens"), default_max=65536)
-            sp = _sanitize_sampling(body)
-            stops = _extract_stops(body)
-            stream = bool(body.get("stream", False))
+            n_msgs, media_sig = len(msgs), turns._media_sig(msgs)
+            try:
+                max_toks = self._check_ctx_and_max(ids, body.get("max_output_tokens") or body.get("max_tokens"), default_max=131072)
+                sp, stops = _sanitize_sampling(body), _extract_stops(body)
+                stream = bool(body.get("stream", False))
+            except Exception:
+                _unlink_quiet(vis_path)
+                raise
+            msgs = None
+            body.clear()
+            if media_sig:
+                _trim_heap()
             rid = "resp_" + uuid.uuid4().hex[:20]
             mid = "msg_" + uuid.uuid4().hex[:16]
             created = int(time.time())
@@ -1694,8 +1831,8 @@ def make_handler(eng, tok, tpl, enc, turns):
                         elif tcalls:
                             tcalls[-1]["args"] += val["function"].get("arguments", "")
                 cont_str = "".join(content)
-                if not dropped[0] and not stop_hit[0] and not vis_path and raw_gen_ids:
-                    turns.remember(prompt, ids, raw_gen_ids, len(msgs), cont_str, [tc["name"] for tc in tcalls])
+                if not dropped[0] and not stop_hit[0] and raw_gen_ids:
+                    turns.remember(prompt, ids, raw_gen_ids, n_msgs, cont_str, [tc["name"] for tc in tcalls], media_sig=media_sig)
                 out_items = []
                 if cont_str or not tcalls:
                     self._sse({"type": "response.output_text.done", "item_id": mid, "output_index": 0, "content_index": 0, "text": cont_str}, "response.output_text.done")
@@ -1724,8 +1861,8 @@ def make_handler(eng, tok, tpl, enc, turns):
                 else:
                     content.append(val)
             cont_str = "".join(content)
-            if not dropped[0] and not stop_hit[0] and not vis_path and raw_gen_ids:
-                turns.remember(prompt, ids, raw_gen_ids, len(msgs), cont_str, [tc["name"] for tc in tcalls])
+            if not dropped[0] and not stop_hit[0] and raw_gen_ids:
+                turns.remember(prompt, ids, raw_gen_ids, n_msgs, cont_str, [tc["name"] for tc in tcalls], media_sig=media_sig)
             reas_toks = len(tok.encode("".join(reasoning), add_special_tokens=False).ids) if reasoning else 0
             out_items = []
             if cont_str or not tcalls:

@@ -43,18 +43,26 @@ a 1,048,576-token logical context paged to the SSD (4 agents x 262,144 tokens). 
 
 ## GLM-5.3-Flash and DeepSeek-V4.1-Flash (further engines)
 
-Two more forks of the same engine core, built after the Qwen work:
+Additional engines built on the same PS5 Vulkan compute and NVMe-streaming foundation:
 
 - `runtime-glm/` serves **GLM-5.3-Flash** (321B, 18B active, 3:1 KDA + DSA hybrid) with the experts streamed from the
   SSD: about 18-20 tok/s decode (SSD-wait bound), 169 tok/s prefill. Start with [`docs/GLM53-PIVOT.md`](docs/GLM53-PIVOT.md),
   [`docs/GLM53-AUDIT-AND-PLAN-2026-12-07.md`](docs/GLM53-AUDIT-AND-PLAN-2026-12-07.md) and [`runtime-glm/README.md`](runtime-glm/README.md).
-- `runtime-ds/` is the **DeepSeek-V4.1-Flash** port (about 3 tok/s on the console, 56% expert miss rate; the track was
-  closed). Records: [`docs/S36-DSV41-PORT.md`](docs/S36-DSV41-PORT.md), [`docs/S37-DSV41-SPEED-PASS.md`](docs/S37-DSV41-SPEED-PASS.md),
-  [`docs/S38-DSV41-FOUR-AXES.md`](docs/S38-DSV41-FOUR-AXES.md).
+- `runtime-ds41/` serves **DeepSeek-V4.1-Flash-1214** (763B total, 16B active, 20-layer encoder / 20-layer decoder) using
+  hVQ 1.6 bpw experts streamed via `io_uring`, MXFP4 Engram tables, 1M-token two-tier compressed sparse KV, wide
+  layer-major prefill, DSpark 3-stage MTP speculative decoding (greedy and sampled), and runtime-toggleable rank-2
+  abliteration.
+- `runtime-ds/` is the earlier S36-S38 DeepSeek-V4.1-Flash prototype (retained for historical reference alongside
+  [`docs/S36-DSV41-PORT.md`](docs/S36-DSV41-PORT.md), [`docs/S37-DSV41-SPEED-PASS.md`](docs/S37-DSV41-SPEED-PASS.md),
+  and [`docs/S38-DSV41-FOUR-AXES.md`](docs/S38-DSV41-FOUR-AXES.md)).
 
-`scripts/console/model_switch.sh` switches between the engines; GLM boot and restart scripts are alongside it. Some design documents cite internal hand-off notes that are not part of this repository.
+`scripts/console/model_switch.sh` and the dynamic model registry [`scripts/console/models.json`](scripts/console/models.json)
+switch between all four model families (`qwen4`, `qwen-flash-next`, `glm`, `ds41`) from the unified Strata dashboard
+(`runtime-qwen4/tools/dash-rs`). Local-only dashboard overlays, proxies, and extra switch targets can be placed under
+`~/.config/ps5lm/` without modifying tracked files. Some design documents cite internal hand-off notes that are not part
+of this repository.
 
-## Quick start (Qwen4, Qwen3.8 or GLM)
+## Quick start (Qwen4, Qwen3.8, GLM or DeepSeek-V4.1-Flash)
 
 Full guide with a model comparison and troubleshooting: **[`docs/SETUP.md`](docs/SETUP.md)**. The short version:
 
@@ -63,13 +71,13 @@ Full guide with a model comparison and troubleshooting: **[`docs/SETUP.md`](docs
 
 ```bash
 bash scripts/setup.sh doctor          # checks everything and prints the exact fix for each problem
-bash scripts/setup.sh all qwen4       # build, download, pack, serve (or: qwen38, glm)
+bash scripts/setup.sh all qwen4       # build, download, pack, serve (or: qwen38, glm, ds41)
 ```
 
 Each step skips what is already done and is safe to run again. It refuses to build or download next to a running engine
 and refuses to download without enough free disk. When it finishes it prints the dashboard (`:8080`) and API (`:8081`)
-addresses. Disk needed: Qwen4 50 GiB, GLM 190 GiB, Qwen3.8 330 GiB while converting. GLM uses the public EXL3 release
-repacked as `glm205`; the faster custom `glm2rl2` pack is not published.
+addresses. Disk needed: Qwen4 50 GiB, GLM 190 GiB, DeepSeek-V4.1-Flash 215 GiB, Qwen3.8 330 GiB while converting. GLM
+uses the public EXL3 release repacked as `glm205`; the faster custom `glm2rl2` pack is not published.
 
 ## Requirements
 
@@ -198,10 +206,11 @@ CI runs these, compiles every shader variant, and compiles the engine with the c
 | path | contents |
 |---|---|
 | [`runtime/`](runtime/) | the engine: `include/ps5lm/flash_engine.hpp` (engine), `src/flash_decode.cpp` (CLI and `--serve`), `shaders/` (GLSL compute), `tools/` (HTTP server, dashboard, pack and quality tools) |
-| [`runtime-qwen4/`](runtime-qwen4/) | the Qwen4-35B-A3B engine (GDDR6-resident, MTP, batched agents, SSD-paged KV): `src/`, `include/ps5lm/`, `shaders/`, `tools/` (server, dashboard, packer) |
-| [`runtime-glm/`](runtime-glm/), [`runtime-ds/`](runtime-ds/) | the GLM-5.3-Flash and DeepSeek-V4.1-Flash engines (same layout as `runtime-qwen4/`) |
+| [`runtime-qwen4/`](runtime-qwen4/) | the Qwen4-35B-A3B engine (GDDR6-resident, MTP, batched agents, SSD-paged KV, runtime rank-2 abliteration) and unified Rust/Strata dashboard (`tools/dash-rs/`) |
+| [`runtime-ds41/`](runtime-ds41/) | the DeepSeek-V4.1-Flash-1214 engine (hVQ 1.6 bpw, MXFP4 Engram, 1M sparse KV, wide prefill, DSpark 3-stage MTP, runtime abliteration) |
+| [`runtime-glm/`](runtime-glm/), [`runtime-ds/`](runtime-ds/) | the GLM-5.3-Flash engine and the earlier S36-S38 DeepSeek-V4.1-Flash prototype |
 | [`ps5/appliance/`](ps5/appliance/) | boot modes, systemd units, served configuration |
-| [`scripts/`](scripts/) | PC-side sync/build; `scripts/console/`: smoke test, preflight, benchmarks, hardware probes, the low-memory kernel module |
+| [`scripts/`](scripts/) | one-command `setup.sh`, PC-side sync/build; `scripts/console/`: `models.json` registry, `model_switch.sh`, smoke test, preflight, benchmarks, hardware probes, the low-memory kernel module |
 | [`docs/`](docs/) | design and measurements (start with `ARCHITECTURE.md`) |
 | [`engine/`](engine/), [`tools/`](tools/) | the Python bandwidth and hit-rate model and the probe battery that came before the engine |
 | [`research/`](research/) | literature studies and design history written before and during the build |

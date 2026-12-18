@@ -161,8 +161,8 @@ def collect_visual_refs(messages):
             if not isinstance(p, dict):
                 continue
             t = p.get("type")
-            if t in ("image", "image_url"):
-                info = p.get("image_url") if t == "image_url" else p
+            if t in ("image", "image_url", "input_image"):
+                info = p.get("image_url") if t in ("image_url", "input_image") else p
                 ref = info.get("url") if isinstance(info, dict) and "url" in info else (
                     next((p[k] for k in ("image", "url", "path", "base64") if k in p), info)
                 )
@@ -178,55 +178,79 @@ def collect_visual_refs(messages):
     return images, videos
 
 
-def prepare_multimodal_inputs(messages, tok, base_ids, max_image_pixels=1048576, video_fps=2.0, max_video_frames=64):
-    """Preprocess images/videos, write binary Q4VI file, and expand vision pad tokens in base_ids."""
+def prepare_multimodal_inputs(messages, tok, base_ids, max_image_pixels=1048576, video_fps=2.0, max_video_frames=64, vis_dir=None):
+    """Preprocess images/videos, stream binary Q4VI file to disk, and expand vision pad tokens in base_ids."""
     img_refs, vid_refs = collect_visual_refs(messages)
     if not img_refs and not vid_refs:
         return base_ids, None
 
-    items = []  # (kind, gt, gh, gw, patches, extra)
+    if vis_dir:
+        os.makedirs(vis_dir, exist_ok=True)
+        tmp_dir = vis_dir
+    elif os.path.isdir("/var/tmp"):
+        tmp_dir = "/var/tmp"
+    else:
+        tmp_dir = tempfile.gettempdir()
+
+    vpath = os.path.join(tmp_dir, f"qwen4_vis_{uuid.uuid4().hex[:12]}.bin")
+    n_items = 0
     img_iter = iter(img_refs)
     vid_iter = iter(vid_refs)
     out_ids = []
     i = 0
     n = len(base_ids)
-    while i < n:
-        tid = base_ids[i]
-        if tid == IMAGE_PAD_ID:
-            ref = next(img_iter)
-            gt, gh, gw, patches = load_image_patches(ref, max_pixels=max_image_pixels)
-            n_toks = (gt * gh * gw) // 4
-            items.append((1, gt, gh, gw, patches))
-            out_ids.extend([IMAGE_PAD_ID] * n_toks)
-            i += 1
-        elif tid == VIDEO_PAD_ID:
-            ref = next(vid_iter)
-            gt, gh, gw, ts, patches = load_video_patches(ref, target_fps=video_fps, max_frames=max_video_frames)
-            frame_toks = (gh * gw) // 4
-            items.append((2, gt, gh, gw, patches))
-            # Replace surrounding <|vision_start|><|video_pad|><|vision_end|> with per-frame timestamped blocks
-            if out_ids and out_ids[-1] == VISION_START_ID:
-                out_ids.pop()
-            if i + 1 < n and base_ids[i + 1] == VISION_END_ID:
-                i += 1
-            for fidx in range(gt):
-                ts_ids = tok.encode(f"<{ts[fidx]:.1f} seconds>", add_special_tokens=False).ids
-                out_ids.extend(ts_ids)
-                out_ids.append(VISION_START_ID)
-                out_ids.extend([VIDEO_PAD_ID] * frame_toks)
-                out_ids.append(VISION_END_ID)
-            i += 1
-        else:
-            out_ids.append(tid)
-            i += 1
+    try:
+        with open(vpath, "wb") as f:
+            f.write(struct.pack("<II", VIS_MAGIC, 0))
+            while i < n:
+                tid = base_ids[i]
+                if tid == IMAGE_PAD_ID:
+                    ref = next(img_iter)
+                    gt, gh, gw, patches = load_image_patches(ref, max_pixels=max_image_pixels)
+                    n_toks = (gt * gh * gw) // 4
+                    f.write(struct.pack("<IIII", 1, gt, gh, gw))
+                    f.write(patches.tobytes())
+                    del patches
+                    n_items += 1
+                    out_ids.extend([IMAGE_PAD_ID] * n_toks)
+                    i += 1
+                elif tid == VIDEO_PAD_ID:
+                    ref = next(vid_iter)
+                    gt, gh, gw, ts, patches = load_video_patches(ref, target_fps=video_fps, max_frames=max_video_frames)
+                    frame_toks = (gh * gw) // 4
+                    f.write(struct.pack("<IIII", 2, gt, gh, gw))
+                    f.write(patches.tobytes())
+                    del patches
+                    n_items += 1
+                    # Replace surrounding <|vision_start|><|video_pad|><|vision_end|> with per-frame timestamped blocks
+                    if out_ids and out_ids[-1] == VISION_START_ID:
+                        out_ids.pop()
+                    if i + 1 < n and base_ids[i + 1] == VISION_END_ID:
+                        i += 1
+                    for fidx in range(gt):
+                        ts_ids = tok.encode(f"<{ts[fidx]:.1f} seconds>", add_special_tokens=False).ids
+                        out_ids.extend(ts_ids)
+                        out_ids.append(VISION_START_ID)
+                        out_ids.extend([VIDEO_PAD_ID] * frame_toks)
+                        out_ids.append(VISION_END_ID)
+                    i += 1
+                else:
+                    out_ids.append(tid)
+                    i += 1
+            if n_items > 0:
+                f.seek(0)
+                f.write(struct.pack("<II", VIS_MAGIC, n_items))
+    except Exception:
+        try:
+            os.unlink(vpath)
+        except OSError:
+            pass
+        raise
 
-    if not items:
+    if n_items == 0:
+        try:
+            os.unlink(vpath)
+        except OSError:
+            pass
         return out_ids, None
-
-    vpath = os.path.join(tempfile.gettempdir(), f"qwen4_vis_{uuid.uuid4().hex[:12]}.bin")
-    with open(vpath, "wb") as f:
-        f.write(struct.pack("<II", VIS_MAGIC, len(items)))
-        for kind, gt, gh, gw, patches in items:
-            f.write(struct.pack("<IIII", kind, gt, gh, gw))
-            f.write(patches.tobytes())
     return out_ids, vpath

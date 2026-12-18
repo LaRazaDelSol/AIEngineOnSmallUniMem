@@ -312,8 +312,8 @@ struct UpResp {
     left: Option<u64>, // Content-Length remaining (None: read to EOF)
 }
 
-fn up_connect(o: &Opts, timeout: Duration) -> std::io::Result<TcpStream> {
-    let addr = (o.upstream_host.as_str(), o.upstream_port).to_socket_addrs()?.next()
+fn up_connect_to(host: &str, port: u16, timeout: Duration) -> std::io::Result<TcpStream> {
+    let addr = (host, port).to_socket_addrs()?.next()
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "upstream address"))?;
     let s = TcpStream::connect_timeout(&addr, timeout.min(Duration::from_secs(10)))?;
     s.set_read_timeout(Some(timeout))?;
@@ -324,8 +324,13 @@ fn up_connect(o: &Opts, timeout: Duration) -> std::io::Result<TcpStream> {
 
 fn up_request(o: &Opts, method: &str, path: &str, headers: &[(String, String)], body: &[u8], timeout: Duration)
               -> std::io::Result<UpResp> {
-    let mut s = up_connect(o, timeout)?;
-    let mut head = format!("{method} {path} HTTP/1.1\r\nHost: {}:{}\r\n", o.upstream_host, o.upstream_port);
+    up_request_to(&o.upstream_host, o.upstream_port, method, path, headers, body, timeout)
+}
+
+fn up_request_to(host: &str, port: u16, method: &str, path: &str, headers: &[(String, String)], body: &[u8], timeout: Duration)
+                 -> std::io::Result<UpResp> {
+    let mut s = up_connect_to(host, port, timeout)?;
+    let mut head = format!("{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\n");
     for (k, v) in headers {
         head.push_str(k);
         head.push_str(": ");
@@ -623,7 +628,7 @@ fn check_upstream(o: &Opts) -> Map<String, Value> {
             if let Some((_, h)) = get_json(o, "/health", t) {
                 let ctx = h.get("max_ctx").filter(|v| truthy(v)).and_then(|v| num(Some(v))).map(|x| x.trunc());
                 u.insert("ctx".into(), jn(ctx));
-                for k in ["slots", "pool_gib", "resident_gib", "mode", "mtp", "vision", "slot_ctx", "max_batch", "batch"] {
+                for k in ["slots", "pool_gib", "resident_gib", "mode", "mtp", "vision", "slot_ctx", "max_batch", "batch", "ablit"] {
                     u.insert(k.into(), h.get(k).cloned().unwrap_or(Value::Null));
                 }
             } else {
@@ -664,16 +669,9 @@ fn check_metrics(o: &Opts) -> Map<String, Value> {
     e.insert("engine_requests".into(), s("requests"));
     for k in ["spec", "spec_gate", "pack", "bits", "predict", "mode", "resident_gib", "slot_ctx", "max_batch", "mtp_gate"] { e.insert(k.into(), a(k)); }
     if let Some(b) = m.get("batch") { e.insert("batch".into(), b.clone()); }
+    if let Some(a) = m.get("ablit") { e.insert("ablit".into(), a.clone()); }
     let pack_str = args.get("pack").and_then(|v| v.as_str()).unwrap_or("");
-    let active_target = match pack_str {
-        "qwen4_265k4" => "qwen4-resident-k4",
-        "qwen4_265" => "qwen4-resident",
-        "qwen4_317k4" => "qwen4-hybrid-k4",
-        "qwen4_317" => "qwen4-hybrid",
-        _ if pack_str.starts_with("experts_exl3") => "qwen-flash-next",
-        _ if pack_str.starts_with("glm") => "glm",
-        _ => "",
-    };
+    let active_target = detect_active_target(pack_str, "");
     if !active_target.is_empty() {
         e.insert("active_target".into(), Value::from(active_target));
     }
@@ -744,10 +742,9 @@ fn sampler(sh: Arc<Shared>) {
         if let Some(u) = up { st.upstream = u; }
         if !eng.contains_key("active_target") {
             let up_model = st.upstream.get("model").and_then(|v| v.as_str()).unwrap_or("");
-            if up_model.contains("glm") {
-                eng.insert("active_target".into(), Value::from("glm"));
-            } else if up_model.contains("flash-next") {
-                eng.insert("active_target".into(), Value::from("qwen-flash-next"));
+            let detected = detect_active_target("", up_model);
+            if !detected.is_empty() {
+                eng.insert("active_target".into(), Value::from(detected));
             }
         }
         st.engine = eng;
@@ -835,29 +832,121 @@ fn median(mut v: Vec<f64>) -> Option<f64> {
     Some(if n % 2 == 1 { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) / 2.0 })
 }
 
+const DEFAULT_MODELS_JSON: &str = include_str!("../../../../scripts/console/models.json");
+
+fn valid_target_id(id: &str) -> bool {
+    let mut cs = id.chars();
+    let Some(first) = cs.next() else { return false };
+    (first.is_ascii_lowercase() || first.is_ascii_digit())
+        && id.len() <= 64
+        && cs.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+type ModelEntry = Map<String, Value>;
+
+fn load_model_registry() -> (String, Vec<ModelEntry>) {
+    let parse = |raw: &str| -> Option<(String, Vec<ModelEntry>)> {
+        let v: Value = serde_json::from_str(raw).ok()?;
+        let def = v.get("default_target").and_then(|x| x.as_str()).unwrap_or("qwen4-resident-k4").to_string();
+        let list = v.get("models").and_then(|x| x.as_array())?.iter()
+            .filter_map(|m| m.as_object().cloned()).collect();
+        Some((def, list))
+    };
+    let manifest_path = home("~/ps5lm/src/scripts/console/models.json");
+    let (mut def_target, mut models) = fs::read_to_string(&manifest_path).ok()
+        .and_then(|s| parse(&s))
+        .or_else(|| parse(DEFAULT_MODELS_JSON))
+        .unwrap_or_else(|| ("qwen4-resident-k4".into(), Vec::new()));
+    // Optional local-only override (gitignored, never committed to public repo)
+    let local_path = home("~/.config/ps5lm/models.local.json");
+    if let Ok(local_raw) = fs::read_to_string(&local_path) {
+        if let Some((ldef, lmodels)) = parse(&local_raw) {
+            if !ldef.is_empty() { def_target = ldef; }
+            for lm in lmodels {
+                let Some(lid) = lm.get("id").and_then(|x| x.as_str()) else { continue };
+                if !valid_target_id(lid) { continue; }
+                if let Some(slot) = models.iter_mut().find(|m| m.get("id").and_then(|x| x.as_str()) == Some(lid)) {
+                    *slot = lm;
+                } else {
+                    models.push(lm);
+                }
+            }
+        }
+    }
+    (def_target, models)
+}
+
+fn detect_active_target(pack_str: &str, model_str: &str) -> String {
+    let (_, models) = load_model_registry();
+    let m_low = model_str.to_ascii_lowercase();
+    for m in &models {
+        let Some(id) = m.get("id").and_then(|v| v.as_str()) else { continue };
+        let Some(det) = m.get("detect").and_then(|v| v.as_object()) else { continue };
+        if !pack_str.is_empty() {
+            if let Some(ex) = det.get("pack_exact").and_then(|v| v.as_str()) {
+                if pack_str == ex { return id.to_string(); }
+            }
+            if let Some(pre) = det.get("pack_prefix").and_then(|v| v.as_str()) {
+                if pack_str.starts_with(pre) { return id.to_string(); }
+            }
+        }
+        if !m_low.is_empty() {
+            if let Some(sub) = det.get("model_contains").and_then(|v| v.as_str()) {
+                if m_low.contains(&sub.to_ascii_lowercase()) { return id.to_string(); }
+            }
+        }
+        if pack_str.is_empty() && m_low.is_empty() {
+            if let Some(port) = det.get("tcp_port").and_then(|v| v.as_u64()).and_then(|p| u16::try_from(p).ok()) {
+                let host = det.get("tcp_host").and_then(|v| v.as_str()).unwrap_or("127.0.0.1");
+                if let Ok(mut addrs) = (host, port).to_socket_addrs() {
+                    if let Some(addr) = addrs.next() {
+                        if TcpStream::connect_timeout(&addr, Duration::from_millis(80)).is_ok() {
+                            return id.to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    String::new()
+}
+
 fn available_models() -> Value {
     let h = std::env::var("HOME").unwrap_or_else(|_| "/home/steam".into());
-    let has = |rel: &str| std::path::Path::new(&format!("{h}/{rel}")).exists();
-    json!([
-        {"id": "qwen4-resident-k4", "label": "Qwen4 Resident K4", "badge": "Fastest · 92 tok/s",
-         "desc": "2.65 bpw · K4 trunk · Q4 KV · 1M ctx · Vision + 4-Agent Batch",
-         "available": has("ps5lm/qwen4/qwen4_265k4.pack") && has("ps5lm/qwen4/qwen4_265k4_trunk.safetensors")},
-        {"id": "qwen4-resident", "label": "Qwen4 Resident K6", "badge": "Balanced · 89 tok/s",
-         "desc": "2.65 bpw · K6 trunk · Q4 KV · 1M ctx · Vision + 4-Agent Batch",
-         "available": has("ps5lm/qwen4/qwen4_265.pack") && has("ps5lm/qwen4/qwen4_265_trunk.safetensors")},
-        {"id": "qwen4-hybrid-k4", "label": "Qwen4 Hybrid K4", "badge": "3.17 bpw · 71 tok/s",
-         "desc": "3.17 bpw · K4 trunk · L1+L2 Pool (320 MiB lowmem) · Higher Quality",
-         "available": has("ps5lm/qwen4/qwen4_317k4.pack") && has("ps5lm/qwen4/qwen4_317k4_trunk.safetensors")},
-        {"id": "qwen4-hybrid", "label": "Qwen4 Hybrid K7", "badge": "3.17 bpw · Max Quality",
-         "desc": "3.17 bpw · K7 trunk · L1+L2 Pool · Max Precision",
-         "available": has("ps5lm/qwen4/qwen4_317.pack") && has("ps5lm/qwen4/qwen4_317_trunk.safetensors")},
-        {"id": "qwen-flash-next", "label": "Qwen3.8-Flash-Next", "badge": "125B · 3.18 bpw · 55 tok/s",
-         "desc": "125B MoE (6B active) · EXL3 3.18 bpw · 262k Q4 KV · NVMe Streaming",
-         "available": has("ps5lm/model/experts_exl3.pack") && has("ps5lm/model/ngram_bf16.bin") && has("ps5lm/build14/flash_decode")},
-        {"id": "glm", "label": "GLM-5.3-Flash", "badge": "321B EXL3 · 256k",
-         "desc": "321B MoE (18B active) · NVMe Streaming · Alternate Model Family",
-         "available": has("ps5lm/glm/glm2rl2.pack") && has("ps5lm/build-glm/glm_flash_decode")},
-    ])
+    let has = |rel: &str| {
+        if rel.starts_with('/') { std::path::Path::new(rel).exists() }
+        else { std::path::Path::new(&format!("{h}/{rel}")).exists() }
+    };
+    let (_, models) = load_model_registry();
+    let out: Vec<Value> = models.into_iter().map(|mut m| {
+        let mut missing: Vec<String> = Vec::new();
+        if let Some(reqs) = m.get("requires").and_then(|v| v.as_array()) {
+            for r in reqs {
+                if let Some(p) = r.as_str() {
+                    if !has(p) { missing.push(p.to_string()); }
+                }
+            }
+        }
+        if let Some(any_reqs) = m.get("requires_any").and_then(|v| v.as_array()) {
+            if !any_reqs.is_empty() {
+                let ok_any = any_reqs.iter().filter_map(|v| v.as_str()).any(has);
+                if !ok_any {
+                    let joined: Vec<&str> = any_reqs.iter().filter_map(|v| v.as_str()).collect();
+                    missing.push(format!("one of: {}", joined.join(" | ")));
+                }
+            }
+        }
+        let avail = missing.is_empty();
+        m.insert("available".into(), Value::from(avail));
+        if !missing.is_empty() {
+            m.insert("missing_files".into(), Value::Array(missing.into_iter().map(Value::from).collect()));
+        }
+        m.remove("requires");
+        m.remove("requires_any");
+        m.remove("detect");
+        Value::Object(m)
+    }).collect();
+    Value::Array(out)
 }
 
 fn handle_switch(sh: &Shared, body: &[u8]) -> (u16, Vec<u8>) {
@@ -869,23 +958,28 @@ fn handle_switch(sh: &Shared, body: &[u8]) -> (u16, Vec<u8>) {
     if until > now_s {
         return (409, json!({"ok": false, "error": format!("A model switch is already in progress ({}s remaining) — wait before switching again.", until - now_s)}).to_string().into_bytes());
     }
+    let (def_target, _) = load_model_registry();
     let raw = j.get("target").and_then(|v| v.as_str()).unwrap_or("").trim();
     let target = if raw == "restart" {
         let st = sh.lock();
-        st.engine.get("active_target").and_then(|v| v.as_str()).unwrap_or("qwen4-resident-k4").to_string()
+        st.engine.get("active_target").and_then(|v| v.as_str()).unwrap_or(&def_target).to_string()
+    } else if valid_target_id(raw) {
+        raw.to_string()
     } else {
-        match raw {
-            "qwen4-resident-k4" | "qwen4-resident" | "qwen4-hybrid-k4" | "qwen4-hybrid" | "qwen-flash-next" | "glm" => raw.to_string(),
-            _ => return (400, json!({"ok": false, "error": format!("unknown target: {raw}")}).to_string().into_bytes()),
-        }
+        return (400, json!({"ok": false, "error": format!("invalid target: {raw}")}).to_string().into_bytes());
     };
-    let avail = available_models().as_array().and_then(|arr| {
+    let models = available_models();
+    let entry = models.as_array().and_then(|arr| {
         arr.iter().find(|m| m.get("id").and_then(|v| v.as_str()) == Some(target.as_str()))
-            .and_then(|m| m.get("available").and_then(|v| v.as_bool()))
-    }).unwrap_or(false);
+    });
+    let Some(entry) = entry else {
+        return (400, json!({"ok": false, "error": format!("unknown target: {target}")}).to_string().into_bytes());
+    };
+    let avail = entry.get("available").and_then(|v| v.as_bool()).unwrap_or(false);
     if !avail {
         return (400, json!({"ok": false, "error": format!("target '{target}' is not installed on this PS5 (refusing to stop active engine)")}).to_string().into_bytes());
     }
+    let timeout_s = entry.get("switch_timeout_s").and_then(|v| v.as_u64()).unwrap_or(35).clamp(15, 180);
     let script = home("~/ps5lm/src/scripts/console/model_switch.sh");
     if !std::path::Path::new(&script).exists() {
         return (500, json!({"ok": false, "error": format!("switch script not found: {script}")}).to_string().into_bytes());
@@ -900,8 +994,8 @@ fn handle_switch(sh: &Shared, body: &[u8]) -> (u16, Vec<u8>) {
         .spawn()
     {
         Ok(_) => {
-            sh.switching_until.store(epoch_s() as u64 + 35, Ordering::Relaxed);
-            (202, json!({"ok": true, "target": target}).to_string().into_bytes())
+            sh.switching_until.store(epoch_s() as u64 + timeout_s, Ordering::Relaxed);
+            (202, json!({"ok": true, "target": target, "timeout_s": timeout_s}).to_string().into_bytes())
         }
         Err(e) => (500, json!({"ok": false, "error": format!("failed to launch switch: {e}")}).to_string().into_bytes()),
     }
@@ -1067,6 +1161,139 @@ fn send(c: &mut TcpStream, code: u16, body: &[u8], ctype: &str, cache: &str, ext
     let _ = c.write_all(body);
 }
 
+/// Optional local-only UI overlay (~/.config/ps5lm/ui_overlay.local.json) applied dynamically to PAGE.
+/// Allows local customizations to survive public dashboard rebuilds without patching source files.
+fn load_page_overlay() -> Option<(Vec<u8>, String)> {
+    let cfg_dir = home("~/.config/ps5lm");
+    let raw = fs::read_to_string(format!("{cfg_dir}/ui_overlay.local.json")).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    let patches = v.get("patches").and_then(|p| p.as_array())?;
+    if patches.is_empty() { return None; }
+    let mut html = String::from_utf8_lossy(PAGE).into_owned();
+    let mut applied = 0usize;
+    for p in patches {
+        let Some(anchor) = p.get("anchor").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) else { continue };
+        let content = if let Some(s) = p.get("content").and_then(|x| x.as_str()) {
+            s.to_string()
+        } else if let Some(rel) = p.get("file").and_then(|x| x.as_str()) {
+            let fp = if rel.starts_with('/') { rel.to_string() } else { format!("{cfg_dir}/{rel}") };
+            let Ok(s) = fs::read_to_string(&fp) else { continue };
+            s
+        } else {
+            continue;
+        };
+        let Some(pos) = html.find(anchor) else { continue };
+        let mode = p.get("mode").and_then(|x| x.as_str()).unwrap_or("before");
+        match mode {
+            "after" => html.insert_str(pos + anchor.len(), &content),
+            "replace" => html.replace_range(pos..pos + anchor.len(), &content),
+            _ => html.insert_str(pos, &content),
+        }
+        applied += 1;
+    }
+    if applied == 0 { return None; }
+    let bytes = html.into_bytes();
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in &bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    Some((bytes, format!("\"local-{h:016x}\"")))
+}
+
+struct LocalProxy {
+    prefix: String,
+    host: String,
+    port: u16,
+    strip_prefix: bool,
+    timeout_s: u64,
+    offline_status: u16,
+    offline_body: Vec<u8>,
+}
+
+/// Optional local-only reverse proxy routes (~/.config/ps5lm/proxies.local.json).
+fn load_local_proxies() -> Vec<LocalProxy> {
+    let raw = match fs::read_to_string(home("~/.config/ps5lm/proxies.local.json")) {
+        Ok(s) => s,
+        Err(_) => return Vec::new(),
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else { return Vec::new() };
+    let Some(arr) = v.get("proxies").and_then(|x| x.as_array()) else { return Vec::new() };
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(prefix) = item.get("prefix").and_then(|x| x.as_str()).filter(|s| s.starts_with('/')) else { continue };
+        let Some(port) = item.get("port").and_then(|x| x.as_u64()).and_then(|p| u16::try_from(p).ok()) else { continue };
+        let host = item.get("host").and_then(|x| x.as_str()).unwrap_or("127.0.0.1").to_string();
+        let strip_prefix = item.get("strip_prefix").and_then(|x| x.as_bool()).unwrap_or(false);
+        let timeout_s = item.get("timeout_s").and_then(|x| x.as_u64()).unwrap_or(600).clamp(5, 3600);
+        let offline_status = item.get("offline_status").and_then(|x| x.as_u64()).and_then(|c| u16::try_from(c).ok()).unwrap_or(503);
+        let offline_body = match item.get("offline_body") {
+            Some(Value::String(s)) => s.as_bytes().to_vec(),
+            Some(other) => other.to_string().into_bytes(),
+            None => json!({"ok": false, "status": "offline", "error": "Local service is not running"}).to_string().into_bytes(),
+        };
+        out.push(LocalProxy { prefix: prefix.to_string(), host, port, strip_prefix, timeout_s, offline_status, offline_body });
+    }
+    out
+}
+
+fn proxy_local(c: &mut TcpStream, req: &Request, path: &str) -> bool {
+    let proxies = load_local_proxies();
+    let Some(route) = proxies.iter().find(|r| {
+        path.starts_with(&r.prefix) || path == r.prefix.trim_end_matches('/')
+    }) else { return false };
+    let up_path = if route.strip_prefix {
+        let base = route.prefix.trim_end_matches('/');
+        let rest = req.path.strip_prefix(base).unwrap_or(&req.path);
+        if rest.is_empty() || rest.starts_with('?') { format!("/{rest}") } else { rest.to_string() }
+    } else {
+        req.path.clone()
+    };
+    let headers: Vec<(String, String)> = req.headers.iter()
+        .filter(|(k, _)| !HOP.iter().any(|h| k.eq_ignore_ascii_case(h))).cloned().collect();
+    match up_request_to(&route.host, route.port, &req.method, &up_path, &headers, &req.body, Duration::from_secs(route.timeout_s)) {
+        Err(e) => {
+            match e.kind() {
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotConnected => {
+                    send(c, route.offline_status, &route.offline_body, "application/json", "no-store", "");
+                }
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
+                    let msg = json!({"ok": false, "error": format!("Local service timed out: {e}")}).to_string();
+                    send(c, 504, msg.as_bytes(), "application/json", "no-store", "");
+                }
+                _ => {
+                    let msg = json!({"ok": false, "error": format!("Local service unreachable: {e}")}).to_string();
+                    send(c, 502, msg.as_bytes(), "application/json", "no-store", "");
+                }
+            }
+        }
+        Ok(mut r) => {
+            let mut head = format!("HTTP/1.1 {} {}\r\n", r.status, r.reason);
+            let mut has_cors = false;
+            for (k, v) in &r.headers {
+                if k.eq_ignore_ascii_case("access-control-allow-origin") { has_cors = true; }
+                if !HOP.iter().any(|h| k.eq_ignore_ascii_case(h)) {
+                    head.push_str(&format!("{k}: {v}\r\n"));
+                }
+            }
+            if !has_cors {
+                head.push_str("Access-Control-Allow-Origin: *\r\n");
+            }
+            head.push_str("Connection: close\r\n\r\n");
+            if c.write_all(head.as_bytes()).is_ok() {
+                let mut buf = vec![0u8; 16384];
+                loop {
+                    let n = match r.read_piece(&mut buf) { Ok(0) | Err(_) => break, Ok(n) => n };
+                    if c.write_all(&buf[..n]).is_err() { break; }
+                }
+            }
+        }
+    }
+    let _ = c.shutdown(Shutdown::Both);
+    unsafe { malloc_trim(0) };
+    true
+}
+
 fn handle(sh: Arc<Shared>, mut c: TcpStream) {
     let _ = c.set_read_timeout(Some(Duration::from_secs(300)));
     let _ = c.set_write_timeout(Some(Duration::from_secs(120)));
@@ -1080,7 +1307,14 @@ fn handle(sh: Arc<Shared>, mut c: TcpStream) {
     if req.method == "GET" {
         match path.as_str() {
             "/" | "/dashboard" => {
-                if req.header("if-none-match") == Some(PAGE_ETAG) {
+                if let Some((body, etag)) = load_page_overlay() {
+                    if req.header("if-none-match") == Some(etag.as_str()) {
+                        let h = format!("HTTP/1.0 304 Not Modified\r\nETag: {etag}\r\nConnection: close\r\n\r\n");
+                        let _ = c.write_all(h.as_bytes());
+                    } else {
+                        send(&mut c, 200, &body, "text/html; charset=utf-8", "no-cache", &format!("ETag: {etag}\r\n"));
+                    }
+                } else if req.header("if-none-match") == Some(PAGE_ETAG) {
                     let h = format!("HTTP/1.0 304 Not Modified\r\nETag: {PAGE_ETAG}\r\nConnection: close\r\n\r\n");
                     let _ = c.write_all(h.as_bytes());
                 } else if req.header("accept-encoding").map(|v| v.contains("gzip")).unwrap_or(false) {
@@ -1100,6 +1334,12 @@ fn handle(sh: Arc<Shared>, mut c: TcpStream) {
             "/licenses" => { send(&mut c, 200, LICENSES.as_bytes(), "text/plain; charset=utf-8", "max-age=86400", ""); return; }
             "/favicon.ico" => { send(&mut c, 204, b"", "image/x-icon", "max-age=86400", ""); return; }
             // the page offers the web tools only when this dash runs them (glm_dash.py: proxied -> 404)
+            "/api/models" => {
+                let (def_target, _) = load_model_registry();
+                let body = json!({"default_target": def_target, "models": available_models()}).to_string();
+                send(&mut c, 200, body.as_bytes(), "application/json", "no-store", "");
+                return;
+            }
             "/api/tools" => { send(&mut c, 200, json!({"tools": tools::NAMES}).to_string().as_bytes(), "application/json", "no-store", ""); return; }
             _ => {}
         }
@@ -1114,6 +1354,9 @@ fn handle(sh: Arc<Shared>, mut c: TcpStream) {
     if req.method == "POST" && path == "/api/switch" {
         let (code, body) = handle_switch(&sh, &req.body);
         send(&mut c, code, &body, "application/json", "no-store", "");
+        return;
+    }
+    if proxy_local(&mut c, &req, &path) {
         return;
     }
     proxy(&sh, c, req);

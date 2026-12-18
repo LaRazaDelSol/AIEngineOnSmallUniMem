@@ -343,8 +343,9 @@ int serve_loop(const ps5lm::qwen4::EngineOpts& opt, uint32_t mtp_k, double mtp_g
         std::fprintf(stderr, "[qwen4] mlockall failed (continuing)\n");
     double res_gib = double(eng.trunk_buf.size + eng.slot_tbl_buf.size + eng.ent_tbl_buf.size) / double(1ull << 30);
     for (const auto& b : eng.exp_bufs) res_gib += double(b.size) / double(1ull << 30);
-    std::printf("READY max_ctx=%u slot_ctx=%u res_ctx=%u max_batch=4 vocab=%u model=qwen4-35b-a3b mode=%s kv_bits=%u mtp=%u mtp_gate=%.2f resident_gib=%.2f vision=%d\n",
-                eng.max_ctx(), eng.slot_ctx, eng.res_ctx, eng.vocab(), opt.mode.c_str(), opt.kv_bits, opt.mtp ? mtp_k : 0u, mtp_gate, res_gib, eng.has_vision() ? 1 : 0);
+    std::printf("READY max_ctx=%u slot_ctx=%u res_ctx=%u max_batch=4 vocab=%u model=qwen4-35b-a3b mode=%s kv_bits=%u mtp=%u mtp_gate=%.2f resident_gib=%.2f vision=%d ablit_avail=%d ablit=%d ablit_scale=%.2f ablit_layers=%u\n",
+                eng.max_ctx(), eng.slot_ctx, eng.res_ctx, eng.vocab(), opt.mode.c_str(), opt.kv_bits, opt.mtp ? mtp_k : 0u, mtp_gate, res_gib, eng.has_vision() ? 1 : 0,
+                eng.ablit_available() ? 1 : 0, eng.ablit_enabled() ? 1 : 0, eng.ablit_scale(), eng.ablit_layers);
     std::fflush(stdout);
 
     struct VisItem { uint32_t kind, gt, gh, gw; std::vector<float> emb; };
@@ -430,6 +431,44 @@ int serve_loop(const ps5lm::qwen4::EngineOpts& opt, uint32_t mtp_k, double mtp_g
         while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
         if (line.empty() || line == "X") continue;
         if (line == "Q") break;
+        if (line[0] == 'A' && (line.size() == 1 || line[1] == ' ')) {
+            if (!eng.ablit_available()) {
+                std::printf("A ok=0 err=unavailable\n");
+                std::fflush(stdout);
+                continue;
+            }
+            bool any_act = false;
+            for (uint32_t i = 0; i < 4u; ++i) if (bslots[i].active) any_act = true;
+            if (any_act) {
+                std::printf("A ok=0 err=busy\n");
+                std::fflush(stdout);
+                continue;
+            }
+            float sc = eng.ablit_enabled() ? 0.0f : 1.0f;
+            std::istringstream ass(line.size() > 1 ? line.substr(1) : "");
+            std::string tok;
+            while (ass >> tok) {
+                size_t q = tok.find('=');
+                if (q != std::string::npos) {
+                    std::string k = tok.substr(0, q), v = tok.substr(q + 1);
+                    if (k == "scale") sc = std::clamp(float(std::stod(v)), 0.0f, 2.0f);
+                    else if (k == "enabled") sc = (std::stod(v) != 0.0) ? 1.0f : 0.0f;
+                } else {
+                    sc = std::clamp(float(std::stod(tok)), 0.0f, 2.0f);
+                }
+            }
+            eng.set_ablit(sc);
+            eng.reset();
+            seq.clear();
+            sess_bound = -1;
+            sess_saved_len = 0;
+            seq_has_vis = false;
+            for (auto& b : bslots) b.seq.clear();
+            std::printf("A ok=1 enabled=%d scale=%.2f layers=%u\n",
+                        eng.ablit_enabled() ? 1 : 0, eng.ablit_scale(), eng.ablit_layers);
+            std::fflush(stdout);
+            continue;
+        }
         if (line == "I") {
             uint32_t nact = 0; for (uint32_t i = 0; i < 4u; ++i) if (bslots[i].active) ++nact;
             uint64_t h_l2 = eng.has_pooled_layers ? eng.hybrid_pool.l2_hits : 0ull;
@@ -665,9 +704,25 @@ int serve_loop(const ps5lm::qwen4::EngineOpts& opt, uint32_t mtp_k, double mtp_g
             reuse = seq.size();
         }
         if (reuse > 0 && !vis_queue.empty()) {
-            size_t vis_new = 0;
+            size_t vis_old = 0, vis_new = 0;
+            for (size_t k = 0; k < reuse; ++k) if (ids[k] == IMG_TOK || ids[k] == VID_TOK) ++vis_old;
             for (size_t k = reuse; k < ids.size(); ++k) if (ids[k] == IMG_TOK || ids[k] == VID_TOK) ++vis_new;
-            if (vis_new != vis_q_toks) reuse = 0;
+            if (vis_new == vis_q_toks) {
+                // vis_queue holds only the new tail media items
+            } else if (vis_old + vis_new == vis_q_toks) {
+                size_t skip = 0, dropped_toks = 0;
+                while (skip < vis_queue.size() && dropped_toks < vis_old) {
+                    dropped_toks += vis_queue[skip].emb.size() / 2048ull;
+                    ++skip;
+                }
+                if (dropped_toks == vis_old) {
+                    vis_queue.erase(vis_queue.begin(), vis_queue.begin() + skip);
+                } else {
+                    reuse = 0;
+                }
+            } else {
+                reuse = 0;
+            }
         }
         if (reuse == 0) {
             eng.reset();
@@ -946,6 +1001,8 @@ int main(int argc, char** argv) {
         else if (a == "--kv-store")    opt.kv_store = nx();
         else if (a == "--kv-store-gb") opt.kv_store_gb = std::stod(nx());
         else if (a == "--vision")      opt.vision = (i + 1 < argc && argv[i + 1][0] != '-') ? nx() : "auto";
+        else if (a == "--ablit")       opt.ablit = (i + 1 < argc && argv[i + 1][0] != '-') ? nx() : "auto";
+        else if (a == "--ablit-scale") opt.ablit_scale = std::clamp(float(std::stod(nx())), 0.0f, 2.0f);
         else if (a == "--prefill-chunk") opt.prefill_chunk = uint32_t(std::stoul(nx()));
         else if (a == "--prompt-len")  prompt_len = uint32_t(std::stoul(nx()));
         else if (a == "--ids")         ids_str = nx();

@@ -1,28 +1,41 @@
-"""Qwen4-35B-A3B: repack turboderp/Qwen4-35B-A3B-exl3 local shards into PS5 engine layout:
+"""Qwen4-35B-A3B: repack EXL3 local shards into PS5 engine layout:
   <prefix>.pack                 routed experts of layers 0..39 + layer 40 (MTP), 4 KiB-aligned slots
-  <prefix>.txt                  'layer K2 slot base span' per expert layer (K2 = 2*K: 5=K2.5, 4=K2, 6=K3)
+  <prefix>.txt                  'layer K2 slot base span' per expert layer (K2 = 2*K, or K2_gu:K2_dn)
   <prefix>.json                 metadata + exact per-size-class slot tensor layout (offsets asserted)
   <prefix>_trunk.safetensors    GPU-resident non-expert weights (trunk, shared experts, HC, PLE, lm_head, MTP)
   <prefix>_embed.safetensors    embed_tokens.{signs,trellis} (for /dev/ps5lowmem CPU-only tier, ~368 MiB)
   <prefix>_vision.safetensors   model.visual.* (streamed on demand into GPU scratch on image/video, ~534 MiB)
   ngram_embedding.safetensors   symlinked to SRC/ngram_embedding.safetensors (NVMe pread, ~2 KiB/token)
 
-Low-RAM streaming (4 MiB copy buffer): safe to run on the PS5 while GLM-5.3-Flash is serving.
+Supports both uniform and mixed per-layer / per-projection (gate/up != down) EXL3 checkpoints,
+and assembles experts into canonical slot order (down | gate | up) even across shards.
 
 Usage:
   python3 pack_qwen4.py SRC_DIR OUT_DIR PREFIX
-  e.g. python3 pack_qwen4.py ~/ps5lm/qwen4-exl3-265 ~/ps5lm/qwen4 qwen4_265
 """
 import json, os, re, struct, sys, time
 
-if len(sys.argv) != 4:
-    sys.exit("usage: pack_qwen4.py SRC_DIR OUT_DIR PREFIX")
+EXPERTS_ONLY = "--experts-only" in sys.argv[1:]
+ARGV = [a for a in sys.argv[1:] if a != "--experts-only"]
+if len(ARGV) != 3:
+    sys.exit("usage: pack_qwen4.py [--experts-only] SRC_DIR OUT_DIR PREFIX")
 
-SRC, OUT, PREFIX = sys.argv[1], sys.argv[2], sys.argv[3]
+SRC, OUT, PREFIX = ARGV[0], ARGV[1], ARGV[2]
 E, PAGE = 256, 4096
 NUM_LAYERS = 40
 MTP_LAYER = 40
 LAYERS = list(range(NUM_LAYERS)) + [MTP_LAYER]
+
+CANON_ORDER = [
+    ("down", "suh"), ("down", "svh"), ("down", "mul1"), ("down", "trellis"),
+    ("gate", "suh"), ("gate", "svh"), ("gate", "mul1"), ("gate", "trellis"),
+    ("up", "suh"),   ("up", "svh"),   ("up", "mul1"),   ("up", "trellis"),
+]
+EXP_SIZES = {
+    ("down", "suh"): 1024, ("down", "svh"): 4096, ("down", "mul1"): 4,
+    ("gate", "suh"): 4096, ("gate", "svh"): 1024, ("gate", "mul1"): 4,
+    ("up", "suh"):   4096, ("up", "svh"):   1024, ("up", "mul1"):   4,
+}
 
 RX_EXPERT = re.compile(
     r"model\.language_model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(down|gate|up)_proj\.(trellis|suh|svh|mul1)$"
@@ -42,23 +55,22 @@ for s in shards:
         heads[s] = (8 + n, json.loads(f.read(n)))
 print(f"Loaded headers for {len(shards)} non-ngram shards: {shards}", flush=True)
 
-spans, tmpl_of = {}, {}
+exp_parts = {}
 trunk_list, embed_list, vision_list = [], [], []
 
 for s, (base0, h) in heads.items():
-    per = {}
     for k, v in h.items():
-        if k == "__metadata__":
+        if k == "__metadata__" or idx.get(k) != s:
             continue
         a, b = base0 + v["data_offsets"][0], base0 + v["data_offsets"][1]
         m = RX_EXPERT.match(k)
         mm = RX_MTP_EXPERT.match(k) if not m else None
         if m:
             l, e, proj, kind = int(m.group(1)), int(m.group(2)), m.group(3), m.group(4)
-            per.setdefault((l, e), []).append((a, b, proj, kind, v["shape"], v["dtype"]))
+            exp_parts.setdefault((l, e), {})[(proj, kind)] = (s, a, b, v["shape"], v["dtype"])
         elif mm:
             l, e, proj, kind = MTP_LAYER, int(mm.group(1)), mm.group(2), mm.group(3)
-            per.setdefault((l, e), []).append((a, b, proj, kind, v["shape"], v["dtype"]))
+            exp_parts.setdefault((l, e), {})[(proj, kind)] = (s, a, b, v["shape"], v["dtype"])
         elif k.startswith("model.visual."):
             if ".attn.qkv." not in k:
                 vision_list.append((k, s, a, b, v["shape"], v["dtype"]))
@@ -66,25 +78,49 @@ for s, (base0, h) in heads.items():
             embed_list.append((k, s, a, b, v["shape"], v["dtype"]))
         else:
             trunk_list.append((k, s, a, b, v["shape"], v["dtype"]))
-    for key, ts in per.items():
-        ts.sort()
-        assert len(ts) == 12, f"{key}: expected 12 tensors, got {len(ts)}"
-        st, en = ts[0][0], ts[-1][1]
-        assert sum(b - a for a, b, *_ in ts) == en - st, f"{key}: non-contiguous expert span"
-        tmpl = [(proj, kind, a - st, b - a, shape, dt) for a, b, proj, kind, shape, dt in ts]
-        assert tmpl_of.setdefault(en - st, tmpl) == tmpl, f"{key}: layout differs within size class"
-        spans[key] = (s, st, en - st)
 
-missing = [(l, e) for l in LAYERS for e in range(E) if (l, e) not in spans]
+missing = [(l, e) for l in LAYERS for e in range(E) if (l, e) not in exp_parts]
 assert not missing, f"{len(missing)} experts missing, first {missing[:5]}"
 
-span_len, K2 = {}, {}
+spans, tmpl_of = {}, {}
+K2_gu, K2_dn, span_len = {}, {}, {}
+
 for l in LAYERS:
-    lens = {spans[(l, e)][2] for e in range(E)}
-    assert len(lens) == 1, f"layer {l}: mixed expert sizes {lens}"
-    span_len[l] = lens.pop()
-    gt = next(x for x in tmpl_of[span_len[l]] if x[0] == "gate" and x[1] == "trellis")
-    K2[l] = int(round(2 * gt[4][2] / 16))
+    l_lens, l_kgu, l_kdn = set(), set(), set()
+    for e in range(E):
+        parts = exp_parts[(l, e)]
+        assert len(parts) == 12, f"({l},{e}): expected 12 tensors, got {len(parts)}"
+        ordered = []
+        off = 0
+        tmpl = []
+        for pk in CANON_ORDER:
+            s, a, b, shape, dt = parts[pk]
+            sz = b - a
+            if pk in EXP_SIZES:
+                assert sz == EXP_SIZES[pk], f"({l},{e}) {pk}: expected {EXP_SIZES[pk]}B, got {sz}B"
+            ordered.append((s, a, sz))
+            tmpl.append((pk[0], pk[1], off, sz, shape, dt))
+            off += sz
+        kd = int(round(2 * parts[("down", "trellis")][3][2] / 16))
+        kg = int(round(2 * parts[("gate", "trellis")][3][2] / 16))
+        ku = int(round(2 * parts[("up", "trellis")][3][2] / 16))
+        assert kg == ku, f"({l},{e}): gate K2={kg} != up K2={ku}"
+        assert parts[("down", "trellis")][2] - parts[("down", "trellis")][1] == 65536 * kd
+        assert parts[("gate", "trellis")][2] - parts[("gate", "trellis")][1] == 65536 * kg
+        assert parts[("up", "trellis")][2] - parts[("up", "trellis")][1] == 65536 * ku
+        assert off == 15372 + 65536 * (kd + 2 * kg)
+        s0, a0, _ = ordered[0]
+        contig = all(s == s0 and a == a0 + t[2] for (s, a, _), t in zip(ordered, tmpl))
+        spans[(l, e)] = (s0, a0, off) if contig else ordered
+        key_cls = f"{kg}:{kd}"
+        assert tmpl_of.setdefault(key_cls, tmpl) == tmpl, f"({l},{e}): template mismatch for {key_cls}"
+        l_lens.add(off)
+        l_kgu.add(kg)
+        l_kdn.add(kd)
+    assert len(l_lens) == 1 and len(l_kgu) == 1 and len(l_kdn) == 1, f"layer {l}: mixed expert sizes"
+    span_len[l] = l_lens.pop()
+    K2_gu[l] = l_kgu.pop()
+    K2_dn[l] = l_kdn.pop()
 
 slot = {l: ((span_len[l] + PAGE - 1) // PAGE) * PAGE for l in LAYERS}
 base, acc = {}, 0
@@ -93,17 +129,22 @@ for l in LAYERS:
     acc += slot[l] * E
 total_pack = acc
 
+cls_hist = {}
+for l in range(NUM_LAYERS):
+    ck = f"gu={K2_gu[l]/2:g},dn={K2_dn[l]/2:g}"
+    cls_hist[ck] = cls_hist.get(ck, 0) + 1
 print(
     f"Expert pack: {total_pack / 1e9:.3f} GB ({total_pack / (1024**3):.3f} GiB) | "
-    f"L0..39 K={K2[0]/2:g} ({slot[0]//1024} KiB/slot) | MTP L40 K={K2[MTP_LAYER]/2:g} ({slot[MTP_LAYER]//1024} KiB/slot)",
+    f"L0..39 classes={cls_hist} | MTP L40 gu={K2_gu[MTP_LAYER]/2:g},dn={K2_dn[MTP_LAYER]/2:g} ({slot[MTP_LAYER]//1024} KiB/slot)",
     flush=True,
 )
 
 os.makedirs(OUT, exist_ok=True)
-with open(os.path.join(OUT, PREFIX + ".txt"), "w") as f:
+with open(os.path.join(OUT, PREFIX + ".txt"), "w", newline="\n") as f:
     for l in LAYERS:
-        f.write(f"{l} {K2[l]} {slot[l]} {base[l]} {span_len[l]}\n")
-with open(os.path.join(OUT, PREFIX + ".json"), "w") as f:
+        k2_str = str(K2_gu[l]) if K2_gu[l] == K2_dn[l] else f"{K2_gu[l]}:{K2_dn[l]}"
+        f.write(f"{l} {k2_str} {slot[l]} {base[l]} {span_len[l]}\n")
+with open(os.path.join(OUT, PREFIX + ".json"), "w", newline="\n") as f:
     json.dump(
         {
             "src": SRC,
@@ -114,8 +155,9 @@ with open(os.path.join(OUT, PREFIX + ".json"), "w") as f:
             "slot": slot,
             "base": base,
             "span": span_len,
-            "K2": K2,
-            "template": {str(n): tmpl_of[n] for n in tmpl_of},
+            "K2": K2_gu,
+            "K2_dn": K2_dn,
+            "template": tmpl_of,
         },
         f,
         indent=2,
@@ -126,6 +168,9 @@ src_fd = {s: os.open(os.path.join(SRC, s), os.O_RDONLY) for s in shards}
 def write_safetensors(out_path, items):
     if os.path.exists(out_path + ".done"):
         print(f"Skipping {out_path} (already .done)", flush=True)
+        return
+    if not items:
+        print(f"Skipping {out_path} (0 tensors)", flush=True)
         return
     items = sorted(items, key=lambda x: x[0])
     hdr = {}
@@ -154,9 +199,10 @@ def write_safetensors(out_path, items):
     print(f"Wrote {out_path}: {len(items)} tensors, {off / (1024**2):.1f} MiB in {time.time()-t0:.1f}s", flush=True)
 
 # 1. Write split safetensors (trunk, embed, vision)
-write_safetensors(os.path.join(OUT, PREFIX + "_trunk.safetensors"), trunk_list)
-write_safetensors(os.path.join(OUT, PREFIX + "_embed.safetensors"), embed_list)
-write_safetensors(os.path.join(OUT, PREFIX + "_vision.safetensors"), vision_list)
+if not EXPERTS_ONLY:
+    write_safetensors(os.path.join(OUT, PREFIX + "_trunk.safetensors"), trunk_list)
+    write_safetensors(os.path.join(OUT, PREFIX + "_embed.safetensors"), embed_list)
+    write_safetensors(os.path.join(OUT, PREFIX + "_vision.safetensors"), vision_list)
 
 # 2. Write 4 KiB-aligned expert pack (resumable per layer)
 pack_path = os.path.join(OUT, PREFIX + ".pack")
@@ -172,10 +218,14 @@ for l in LAYERS:
     sl = slot[l]
     b0 = base[l]
     for e in range(E):
-        s, st, ln = spans[(l, e)]
-        buf = os.pread(src_fd[s], ln, st)
+        sp = spans[(l, e)]
+        if isinstance(sp, tuple):
+            s, st, ln = sp
+            buf = os.pread(src_fd[s], ln, st)
+        else:
+            buf = b"".join(os.pread(src_fd[s], sz, a) for s, a, sz in sp)
         os.pwrite(fd, buf, b0 + e * sl)
-        moved += ln
+        moved += len(buf)
     with open(done_path, "a") as df:
         df.write(f"{l}\n")
     if l % 10 == 9 or l == MTP_LAYER:

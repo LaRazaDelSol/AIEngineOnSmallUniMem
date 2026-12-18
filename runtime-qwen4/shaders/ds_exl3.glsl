@@ -1,5 +1,7 @@
-// ds_exl3.glsl -- EXL3 expert slot layout (turboderp trellis format), per matrix:
-//   suh f16[in] | svh f16[out] | mul1 u32 | trellis [in/16][out/16][16K u16]   (gate, down, up as three such blocks)
+// ds_exl3.glsl (S36) -- DeepSeek-V4.1-Flash-1017 EXL3 expert slot (turboderp 2.68bpw, fetch_pack_ds.py):
+//   w1.suh f16[5120] | w1.svh f16[2304] | w1.mul1 u32 | w1.trellis [320][144][16K u16]   (gate 5120 -> 2304)
+//   w2.suh f16[2304] | w2.svh f16[5120] | w2.mul1 u32 | w2.trellis [144][320][16K u16]   (down 2304 -> 5120)
+//   w3.suh f16[5120] | w3.svh f16[2304] | w3.mul1 u32 | w3.trellis [320][144][16K u16]   (up   5120 -> 2304)
 // Linear map as exl3_common.glsl: y = H128(H128(x * suh) . W_inner) * svh. KH = 2K (5 = K2.5, 6 = K3).
 #include "exl3_common.glsl"
 
@@ -23,14 +25,14 @@ const float DS_SWIGLU_LIMIT = 10.0;
         barrier();                                                  \
     }
 
-// ---- numerics: reference-matching rounding ----
-// round to bf16 (RNE), kept in an f32 register: every point where the reference model stores a bf16 tensor
+// ---- S36 numerics of DeepSeek's model.py / kernel.py (see tools/s36/ref/kernel.py) ----
+// round to bf16 (RNE), kept in an f32 register: every point where model.py stores a bf16 tensor
 float bf16r(float x) {
     uint u = floatBitsToUint(x);
     u += 0x7FFFu + ((u >> 16) & 1u);
     return uintBitsToFloat(u & 0xFFFF0000u);
 }
-// 2^ceil(log2(v)) for positive normal v (fast scale rounding)
+// 2^ceil(log2(v)) for positive normal v (kernel.py fast_round_scale)
 float pow2ceil(float v) {
     const uint b = floatBitsToUint(v);
     const int e = int((b >> 23) & 0xFFu) - 127 + ((b & 0x7FFFFFu) != 0u ? 1 : 0);

@@ -6,6 +6,7 @@
 // Mode 3 (8 wg x nb, 256 th):    hyper[b,s,c] += inj[b,s] * block_out[b,c]
 // Mode 4 (1 wg x 256 th):        MTP pre_fc_norm_embedding (BF16 1+w)
 // Mode 5 (8 wg x 256 th):        MTP stream combine: dst[s,c] = fc_h[s,c] + fc_e[c]
+// Mode 6 (1 wg x nb, 256 th):    fused rank-2 abliteration projection + HC residual inject
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
@@ -165,6 +166,51 @@ void main() {
         const float ev = fce.v[tk * 2048u + c];
         for (uint s = 0u; s < 4u; ++s) {
             dst.v[tk * 8192u + s * 2048u + c] = fch.v[tk * 8192u + s * 2048u + c] + ev;
+        }
+        return;
+    }
+
+    if (pc.mode == 6u) {
+        V4 hyp = V4(pc.a_ptr);
+        V4 bo  = V4(pc.b_ptr);
+        F32 inj = F32(pc.c_ptr);
+        const uint bo_base = tk * 512u;
+        vec4 y0 = bo.v[bo_base + tid];
+        vec4 y1 = bo.v[bo_base + tid + 256u];
+        const float sc = (pc.e_ptr != 0ul) ? F32(pc.e_ptr).v[0] : 0.0;
+        if (sc != 0.0 && pc.d_ptr != 0ul) {
+            V4 Bm = V4(pc.d_ptr);
+            const vec4 u0 = Bm.v[tid];
+            const vec4 u1 = Bm.v[tid + 256u];
+            const vec4 v0 = Bm.v[512u + tid];
+            const vec4 v1 = Bm.v[512u + tid + 256u];
+            const float du = dot(y0, u0) + dot(y1, u1);
+            const float dv = dot(y0, v0) + dot(y1, v1);
+            const float sgu = subgroupAdd(du);
+            const float sgv = subgroupAdd(dv);
+            if (gl_SubgroupInvocationID == 0u) {
+                s_red[0][gl_SubgroupID] = sgu;
+                s_red[1][gl_SubgroupID] = sgv;
+            }
+            barrier();
+            const float tu = subgroupAdd((tid < gl_NumSubgroups) ? s_red[0][tid] : 0.0);
+            const float tv = subgroupAdd((tid < gl_NumSubgroups) ? s_red[1][tid] : 0.0);
+            if (tid == 0u) {
+                s_red[0][0] = sc * tu;
+                s_red[1][0] = sc * tv;
+            }
+            barrier();
+            const float au = s_red[0][0];
+            const float av = s_red[1][0];
+            y0 -= au * u0 + av * v0;
+            y1 -= au * u1 + av * v1;
+        }
+        const uint h_base = tk * 2048u;
+        for (uint s = 0u; s < 4u; ++s) {
+            const float w = inj.v[tk * 4u + s];
+            const uint sb = h_base + s * 512u;
+            hyp.v[sb + tid]        += w * y0;
+            hyp.v[sb + tid + 256u] += w * y1;
         }
     }
 }

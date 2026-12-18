@@ -1,0 +1,95 @@
+#version 460
+// ds41_dense_mv.comp -- dense trunk GEMV y[t][r] = sum_c W[r][c] * x[t][c] for 1..8 tokens per pass.
+// One wave64 workgroup per output row (row = y * 32768 + x: dispatch limits); gl_WorkGroupID.z selects a group (grouped wo_a: 8 x [1024 x 4096]).
+//   -DWFMT=0 : GGML Q4_K (144 B / 256 elems; golden decode = ds4_quantfmt.c ds4_deq_q4_K)
+//   -DWFMT=1 : BF16 row-major
+//   -DWFMT=2 : FP8_32x32 (E4M3 plane [rows][cols] then E8M0 tile plane [rows/32][cols/32])
+// flags bit0: round the output to bf16 (the reference tproj round_out / round_bf16 pass).
+#extension GL_GOOGLE_include_directive : require
+#include "ds41_common.glsl"
+#ifndef WFMT
+#define WFMT 0
+#endif
+layout(local_size_x = 64) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t w;      // weights (group 0)
+    uint64_t x;      // f32 [nb][xs] (+ g*xg)
+    uint64_t y;      // f32 [nb][ys] (+ g*yg)
+    uint64_t wgs;    // bytes between groups' weights
+    uint M, K, nb, xs, ys, xg, yg, flags;
+} pc;
+
+void main() {
+    const uint row = gl_WorkGroupID.y * 32768u + gl_WorkGroupID.x, g = gl_WorkGroupID.z, lane = gl_LocalInvocationID.x;
+    if (row >= pc.M) return;
+    const uint64_t wbase = pc.w + uint64_t(g) * pc.wgs;
+    F32 X = F32(pc.x);
+    F32 Y = F32(pc.y);
+    const uint xoff = g * pc.xg, yoff = g * pc.yg;
+    for (uint t0 = 0u; t0 < pc.nb; t0 += 8u) {
+        const uint nt = min(8u, pc.nb - t0);
+        float acc[8];
+        for (uint t = 0u; t < 8u; ++t) acc[t] = 0.0;
+#if WFMT == 0
+        const uint nblk = pc.K >> 8;
+        const uint64_t rb = wbase + uint64_t(row) * uint64_t(nblk) * 144ul;
+        const uint p = lane * 2u, c = p >> 5, q = p & 31u;   // qs bytes p, p+1 of chunk c
+        for (uint b = 0u; b < nblk; ++b) {
+            const uint64_t blk = rb + uint64_t(b) * 144ul;
+            U8 B = U8(blk);
+            const vec2 dd = unpackHalf2x16(uint(B.v[0]) | (uint(B.v[1]) << 8) | (uint(B.v[2]) << 16) | (uint(B.v[3]) << 24));
+            const uint j0 = 2u * c, j1 = 2u * c + 1u;
+            uint s0, m0, s1, m1;
+            if (j0 < 4u) { s0 = uint(B.v[4u + j0]) & 63u; m0 = uint(B.v[8u + j0]) & 63u; }
+            else { s0 = (uint(B.v[8u + j0]) & 0xFu) | ((uint(B.v[j0]) >> 6) << 4); m0 = (uint(B.v[8u + j0]) >> 4) | ((uint(B.v[4u + j0]) >> 6) << 4); }
+            if (j1 < 4u) { s1 = uint(B.v[4u + j1]) & 63u; m1 = uint(B.v[8u + j1]) & 63u; }
+            else { s1 = (uint(B.v[8u + j1]) & 0xFu) | ((uint(B.v[j1]) >> 6) << 4); m1 = (uint(B.v[8u + j1]) >> 4) | ((uint(B.v[4u + j1]) >> 6) << 4); }
+            const float d0 = dd.x * float(s0), mm0 = dd.y * float(m0);
+            const float d1 = dd.x * float(s1), mm1 = dd.y * float(m1);
+            const uint qa = uint(B.v[16u + p]), qb = uint(B.v[17u + p]);
+            const float wa0 = d0 * float(qa & 0xFu) - mm0, wb0 = d0 * float(qb & 0xFu) - mm0;   // sub 2c, elems q, q+1
+            const float wa1 = d1 * float(qa >> 4) - mm1,  wb1 = d1 * float(qb >> 4) - mm1;    // sub 2c+1
+            const uint e0 = (b << 8) + c * 64u + q;
+            for (uint t = 0u; t < nt; ++t) {
+                const uint xb = (t0 + t) * pc.xs + xoff + e0;
+                acc[t] += wa0 * X.v[xb] + wb0 * X.v[xb + 1u] + wa1 * X.v[xb + 32u] + wb1 * X.v[xb + 33u];
+            }
+        }
+#elif WFMT == 1
+        U32 W = U32(wbase + uint64_t(row) * uint64_t(pc.K) * 2ul);
+        for (uint i = lane; i < (pc.K >> 1); i += 64u) {
+            const uint pr = W.v[i];
+            const float w0 = uintBitsToFloat(pr << 16), w1 = uintBitsToFloat(pr & 0xFFFF0000u);
+            for (uint t = 0u; t < nt; ++t) {
+                const uint xb = (t0 + t) * pc.xs + xoff + 2u * i;
+                acc[t] += w0 * X.v[xb] + w1 * X.v[xb + 1u];
+            }
+        }
+#else
+        const uint grow = g * pc.M + row;
+        U32 W = U32(pc.w + uint64_t(grow) * uint64_t(pc.K));
+        const uint sbc = (pc.K + 31u) >> 5;
+        const uint64_t sbase = pc.w + ((pc.wgs != 0ul) ? pc.wgs : uint64_t(pc.M) * uint64_t(pc.K));
+        U8 S = U8(sbase + uint64_t(grow >> 5) * uint64_t(sbc));
+        for (uint i = lane; i < (pc.K >> 2); i += 64u) {
+            const uint pk = W.v[i];
+            const float s = e8m0_to_f32(uint(S.v[(4u * i) >> 5]));
+            float wv[4];
+            for (uint j = 0u; j < 4u; ++j) wv[j] = e4m3_to_f32((pk >> (8u * j)) & 0xFFu) * s;
+            for (uint t = 0u; t < nt; ++t) {
+                const uint xb = (t0 + t) * pc.xs + xoff + 4u * i;
+                acc[t] += wv[0] * X.v[xb] + wv[1] * X.v[xb + 1u] + wv[2] * X.v[xb + 2u] + wv[3] * X.v[xb + 3u];
+            }
+        }
+#endif
+        for (uint t = 0u; t < nt; ++t) {
+            float s = subgroupAdd(acc[t]);
+            if (lane == 0u) {
+                const uint dst = (t0 + t) * pc.ys + yoff + row;
+                if ((pc.flags & 2u) != 0u) s += Y.v[dst];
+                Y.v[dst] = (pc.flags & 1u) != 0u ? bf16r(s) : s;
+            }
+        }
+    }
+}

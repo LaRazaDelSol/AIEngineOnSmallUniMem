@@ -1,0 +1,99 @@
+#version 460
+// ds41_gemm.comp -- wide-prefill dense GEMM: Y[t][g*yg + r] = sum_k W_g[r][k] * X[t][g*xg + k] (t < nb, r < M).
+// Same weight decode as ds41_dense_mv.comp (the weights are bit-identical), tiled like runtime-glm glm_hgemm.comp:
+// one workgroup per 64 rows x 64 tokens, K in steps of 32 through LDS (rows padded to 68 floats), each thread a
+// 4 token x 4 row register tile. fp32 accumulation in k order (the reference prefill uses a GEMM as well; the GEMV's
+// lane-strided order is not reproduced). Grid (ceil(M/64), ceil(nb/64), groups). K % 32 == 0.
+//   -DWFMT=0 Q4_K (a 32-wide K step = one 6-bit scale/min sub-block), 1 BF16, 2 FP8_32x32 (E4M3 + E8M0 tiles)
+// flags bit0: round to bf16; bit1: accumulate (Y += s).
+#extension GL_GOOGLE_include_directive : require
+#include "ds41_common.glsl"
+#ifndef WFMT
+#define WFMT 0
+#endif
+layout(local_size_x = 256) in;
+layout(push_constant, scalar) uniform PC {
+    uint64_t w, x, y, wgs;
+    uint M, K, nb, xs, ys, xg, yg, flags;
+} pc;
+const uint TS = 68u;
+shared float xt[32 * TS];   // [k][token]
+shared float wt[32 * TS];   // [k][row]
+
+void fetch(uint64_t wbase, uint xoff, uint row, uint tok, uint kq, uint k0, out float wv[8], out float xv[8]) {
+    F32 X = F32(pc.x);
+    for (uint e = 0u; e < 8u; ++e) wv[e] = 0.0;
+    if (row < pc.M) {
+#if WFMT == 0
+        const uint nblk = pc.K >> 8, b = k0 >> 8, j = (k0 >> 5) & 7u;
+        const uint64_t blk = wbase + (uint64_t(row) * nblk + b) * 144ul;
+        U32 H = U32(blk);
+        const uint h0 = H.v[0], h1 = H.v[1], h2 = H.v[2], h3 = H.v[3];
+        const vec2 dd = unpackHalf2x16(h0);
+        #define SB(i) ((i) < 4u ? (h1 >> (8u * (i))) & 0xFFu : (i) < 8u ? (h2 >> (8u * ((i) - 4u))) & 0xFFu : (h3 >> (8u * ((i) - 8u))) & 0xFFu)
+        uint s, m;
+        if (j < 4u) { s = SB(j) & 63u; m = SB(j + 4u) & 63u; }
+        else { s = (SB(j + 4u) & 0xFu) | ((SB(j - 4u) >> 6) << 4); m = (SB(j + 4u) >> 4) | ((SB(j) >> 6) << 4); }
+        const float dsc = dd.x * float(s), mm = dd.y * float(m);
+        U32 Q = U32(blk + 16ul + uint64_t((j >> 1) * 32u + kq));
+        const uint q0 = Q.v[0], q1 = Q.v[1], sh = (j & 1u) * 4u;
+        for (uint e = 0u; e < 4u; ++e) {
+            wv[e] = dsc * float((((q0 >> (8u * e)) & 0xFFu) >> sh) & 0xFu) - mm;
+            wv[4u + e] = dsc * float((((q1 >> (8u * e)) & 0xFFu) >> sh) & 0xFu) - mm;
+        }
+#elif WFMT == 1
+        U32 W = U32(wbase + (uint64_t(row) * pc.K + k0 + kq) * 2ul);
+        for (uint e = 0u; e < 4u; ++e) { const uint pr = W.v[e]; wv[2u * e] = uintBitsToFloat(pr << 16); wv[2u * e + 1u] = uintBitsToFloat(pr & 0xFFFF0000u); }
+#else
+        U32 W = U32(wbase + uint64_t(row) * pc.K + k0 + kq);
+        const uint sbc = (pc.K + 31u) >> 5;
+        const float sc = e8m0_to_f32(uint(U8(wbase + uint64_t(pc.M) * pc.K + uint64_t(row >> 5) * sbc).v[k0 >> 5]));
+        const uint p0 = W.v[0], p1 = W.v[1];
+        for (uint e = 0u; e < 4u; ++e) { wv[e] = e4m3_to_f32((p0 >> (8u * e)) & 0xFFu) * sc; wv[4u + e] = e4m3_to_f32((p1 >> (8u * e)) & 0xFFu) * sc; }
+#endif
+    }
+    for (uint e = 0u; e < 8u; ++e) xv[e] = tok < pc.nb ? X.v[tok * pc.xs + xoff + k0 + kq + e] : 0.0;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint r0 = gl_WorkGroupID.x * 64u, t0 = gl_WorkGroupID.y * 64u, g = gl_WorkGroupID.z;
+    const uint64_t wbase = pc.w + uint64_t(g) * pc.wgs;
+    const uint xoff = g * pc.xg, yoff = g * pc.yg;
+    const uint tr = tid >> 4, tc = tid & 15u;
+    const uint lr = tid >> 2, kq = (tid & 3u) * 8u;   // loader: row / token lr, k lanes kq .. kq+7
+    const uint row = r0 + lr, tok = t0 + lr;
+    F32 X = F32(pc.x);
+    float acc[4][4];
+    for (uint i = 0u; i < 4u; ++i) for (uint j = 0u; j < 4u; ++j) acc[i][j] = 0.0;
+    float wv[8], xv[8];
+    fetch(wbase, xoff, row, tok, kq, 0u, wv, xv);
+    for (uint k0 = 0u; k0 < pc.K; k0 += 32u) {
+        barrier();
+        for (uint e = 0u; e < 8u; ++e) { wt[(kq + e) * TS + lr] = wv[e]; xt[(kq + e) * TS + lr] = xv[e]; }
+        barrier();
+        if (k0 + 32u < pc.K) fetch(wbase, xoff, row, tok, kq, k0 + 32u, wv, xv);   // in flight during the math
+        for (uint k = 0u; k < 32u; ++k) {
+            const uint xb = k * TS + tr * 4u, wb = k * TS + tc * 4u;
+            const float a0 = xt[xb], a1 = xt[xb + 1u], a2 = xt[xb + 2u], a3 = xt[xb + 3u];
+            const float b0 = wt[wb], b1 = wt[wb + 1u], b2 = wt[wb + 2u], b3 = wt[wb + 3u];
+            acc[0][0] += a0 * b0; acc[0][1] += a0 * b1; acc[0][2] += a0 * b2; acc[0][3] += a0 * b3;
+            acc[1][0] += a1 * b0; acc[1][1] += a1 * b1; acc[1][2] += a1 * b2; acc[1][3] += a1 * b3;
+            acc[2][0] += a2 * b0; acc[2][1] += a2 * b1; acc[2][2] += a2 * b2; acc[2][3] += a2 * b3;
+            acc[3][0] += a3 * b0; acc[3][1] += a3 * b1; acc[3][2] += a3 * b2; acc[3][3] += a3 * b3;
+        }
+    }
+    F32 Y = F32(pc.y);
+    for (uint i = 0u; i < 4u; ++i) {
+        const uint t = t0 + tr * 4u + i;
+        if (t >= pc.nb) continue;
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint r = r0 + tc * 4u + j;
+            if (r >= pc.M) continue;
+            const uint dst = t * pc.ys + yoff + r;
+            float s = acc[i][j];
+            if ((pc.flags & 2u) != 0u) s += Y.v[dst];
+            Y.v[dst] = (pc.flags & 1u) != 0u ? bf16r(s) : s;
+        }
+    }
+}

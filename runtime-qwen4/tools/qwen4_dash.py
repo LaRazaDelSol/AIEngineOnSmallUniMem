@@ -10,7 +10,7 @@ the expert-stream read rate. It is labelled an estimate everywhere it is shown.
 Original header:
 ps5lm_dash — live monitor + chat + stats proxy for the PS5 inference appliance (S18).
 
-Dashboard for the PlayStation 5 engine: it sits in front of
+Web dashboard and proxy for the PlayStation 5 engine: it sits in front of
 ps5lm_server.py (flash_decode --serve) and forwards every /v1/* request (streaming included), recording
 per-request timing, token counts and the engine's own per-request numbers (expert-pool hit rate, reads per
 token, GPU / expert-wait ms per token, MTP draft acceptance), and samples what this console exposes: the APU die
@@ -1061,6 +1061,9 @@ main{flex:1;min-height:0;display:flex}.view{flex:1;min-height:0;display:flex;fle
 .model-btn[data-family="qwen4"]{--m-tint:#615ced}
 .model-btn[data-family="qfn"]{--m-tint:#0ea5e9}
 .model-btn[data-family="glm"]{--m-tint:#10b981}
+.model-btn[data-family="deepseek"]{--m-tint:#3b82f6}
+.model-btn[data-family="ablit"]{--m-tint:#e11d48}
+.model-grid__sep{width:1px;align-self:stretch;margin:8px 2px;background:var(--st-line);flex:none}
 .model-btn:hover:not(:disabled),.model-btn:focus-visible:not(:disabled){--m-bg:var(--st-surface);flex-grow:1.85;border-color:var(--m-tint);transform:translateY(-2px);box-shadow:0 10px 24px -10px rgba(0,0,0,.28),0 0 0 1px color-mix(in srgb,var(--m-tint) 35%,transparent);outline:none}
 .model-btn:active:not(:disabled){transform:translateY(0)}
 .model-btn[data-active="true"]{--m-bg:color-mix(in srgb,var(--m-tint) 10%,var(--st-surface-2));border-color:var(--m-tint);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--m-tint) 55%,transparent)}
@@ -1084,7 +1087,11 @@ main{flex:1;min-height:0;display:flex}.view{flex:1;min-height:0;display:flex;fle
 .model-btn__details{position:relative;z-index:2;display:grid;grid-template-rows:0fr;width:100%;opacity:0;margin-top:0;transition:grid-template-rows 220ms cubic-bezier(.2,.8,.2,1),opacity 180ms ease,margin-top 220ms ease}
 .model-btn__details-in{overflow:hidden;display:flex;flex-direction:column;align-items:center;gap:5px;padding-top:2px}
 .model-btn:hover:not(:disabled) .model-btn__details,.model-btn:focus-visible:not(:disabled) .model-btn__details{grid-template-rows:1fr;opacity:1;margin-top:5px}
+.model-btn[data-active="true"] .model-btn__details{grid-template-rows:1fr;opacity:1;margin-top:5px}
 .model-btn__badge{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;font-size:10.5px;font-weight:600;color:var(--m-tint);background:color-mix(in srgb,var(--m-tint) 13%,transparent)}
+.model-btn__caps{display:flex;flex-wrap:wrap;justify-content:center;gap:4px;margin-top:2px}
+.model-btn__cap{display:inline-flex;align-items:center;padding:1px 6px;border-radius:999px;font-size:9.5px;font-weight:600;color:var(--st-ink-muted);background:color-mix(in srgb,var(--st-line) 55%,transparent)}
+.model-btn__cap--ablit{color:#f43f5e;background:color-mix(in srgb,#e11d48 14%,transparent)}
 .model-btn__desc{font-size:11px;line-height:1.4;color:var(--st-ink-muted);text-align:center}
 @media (hover:none){.model-btn__details{grid-template-rows:1fr;opacity:1;margin-top:4px}}
 .batch-card{display:flex;flex-direction:column;gap:var(--st-s-3)}
@@ -1098,6 +1105,9 @@ main{flex:1;min-height:0;display:flex}.view{flex:1;min-height:0;display:flex;fle
 .web-res-item a{font-weight:600;color:var(--st-accent-text);word-break:break-word}
 .web-res-item .web-url{display:block;color:var(--st-ink-muted);font-size:11px;margin-top:1px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .web-res-item .web-snip{margin-top:3px;color:var(--st-ink-soft);line-height:1.45}
+.st-ablit-pill{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 10px;border-radius:var(--st-r-pill);border:1px solid #e11d48;background:color-mix(in srgb,#e11d48 13%,var(--st-surface-2));color:#f43f5e;font:600 var(--st-fs-xs)/1 var(--st-font);cursor:pointer;transition:background 150ms,border-color 150ms;white-space:nowrap}
+.st-ablit-pill:hover{background:color-mix(in srgb,#e11d48 22%,var(--st-surface-2))}
+.st-ablit-pill__dot{width:7px;height:7px;border-radius:50%;background:#f43f5e;box-shadow:0 0 0 3px color-mix(in srgb,#f43f5e 28%,transparent)}
 @media (max-width:1100px){.batch-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media (max-width:640px){.st-model-sel{display:none}.batch-grid{grid-template-columns:1fr}}
 </style>
@@ -1106,7 +1116,7 @@ main{flex:1;min-height:0;display:flex}.view{flex:1;min-height:0;display:flex;fle
 <body>
 <svg xmlns="http://www.w3.org/2000/svg" style="display:none"><symbol id="i-chat" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M21 11.5C21 16.194 16.971 20 12 20C10.8 20 9.65 19.78 8.6 19.37L4 20.5L5.2 16.8C3.83 15.34 3 13.5 3 11.5C3 6.806 7.029 3 12 3C16.971 3 21 6.806 21 11.5Z" fill="currentColor"></path><path d="M21 11.5C21 16.194 16.971 20 12 20C10.8 20 9.65 19.78 8.6 19.37L4 20.5L5.2 16.8C3.83 15.34 3 13.5 3 11.5C3 6.806 7.029 3 12 3C16.971 3 21 6.806 21 11.5Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M8 11.5H8.01M12 11.5H12.01M16 11.5H16.01" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-activity" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M2 12C2 7.286 2 4.929 3.464 3.464C4.929 2 7.286 2 12 2C16.714 2 19.071 2 20.536 3.464C22 4.929 22 7.286 22 12C22 16.714 22 19.071 20.536 20.536C19.071 22 16.714 22 12 22C7.286 22 4.929 22 3.464 20.536C2 19.071 2 16.714 2 12Z" fill="currentColor"></path><path d="M2 12C2 7.286 2 4.929 3.464 3.464C4.929 2 7.286 2 12 2C16.714 2 19.071 2 20.536 3.464C22 4.929 22 7.286 22 12C22 16.714 22 19.071 20.536 20.536C19.071 22 16.714 22 12 22C7.286 22 4.929 22 3.464 20.536C2 19.071 2 16.714 2 12Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M6 12.5H8.5L10.5 8L13.5 16L15.5 11.5H18" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-info" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M22 12C22 17.5228 17.5228 22 12 22C6.47715 22 2 17.5228 2 12C2 6.47715 6.47715 2 12 2C17.5228 2 22 6.47715 22 12Z" fill="currentColor"></path><path d="M22 12C22 17.5228 17.5228 22 12 22C6.47715 22 2 17.5228 2 12C2 6.47715 6.47715 2 12 2C17.5228 2 22 6.47715 22 12Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M12 11V16.5M12 7.5H12.01" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-gauge" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M2 15C2 9.477 6.477 5 12 5C17.523 5 22 9.477 22 15C22 16.5 21.7 17.8 21.1 19H2.9C2.3 17.8 2 16.5 2 15Z" fill="currentColor"></path><path d="M2 15C2 9.477 6.477 5 12 5C17.523 5 22 9.477 22 15C22 16.5 21.7 17.8 21.1 19H2.9C2.3 17.8 2 16.5 2 15Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M12 15L16 10.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M13 15C13 15.552 12.552 16 12 16C11.448 16 11 15.552 11 15C11 14.448 11.448 14 12 14C12.552 14 13 14.448 13 15Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-gpu" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M2 7.5C2 6.12 3.12 5 4.5 5H19.5C20.88 5 22 6.12 22 7.5V15.5C22 16.88 20.88 18 19.5 18H4.5C3.12 18 2 16.88 2 15.5V7.5Z" fill="currentColor"></path><path d="M2 7.5C2 6.12 3.12 5 4.5 5H19.5C20.88 5 22 6.12 22 7.5V15.5C22 16.88 20.88 18 19.5 18H4.5C3.12 18 2 16.88 2 15.5V7.5Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M12.5 11.5C12.5 13.433 10.933 15 9 15C7.067 15 5.5 13.433 5.5 11.5C5.5 9.567 7.067 8 9 8C10.933 8 12.5 9.567 12.5 11.5Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M16 9V14M19 9V14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M6 18V20.5M10 18V20.5M14 18V20.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-layers" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M12 3L22 8L12 13L2 8L12 3Z" fill="currentColor"></path><path d="M12 3L22 8L12 13L2 8L12 3Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M2 12L12 17L22 12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M2 16L12 21L22 16" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-thermometer" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M14 14.76V5C14 3.895 13.105 3 12 3C10.895 3 10 3.895 10 5V14.76C8.8 15.45 8 16.73 8 18.2C8 20.4 9.8 22 12 22C14.2 22 16 20.4 16 18.2C16 16.73 15.2 15.45 14 14.76Z" fill="currentColor"></path><path d="M14 14.76V5C14 3.895 13.105 3 12 3C10.895 3 10 3.895 10 5V14.76C8.8 15.45 8 16.73 8 18.2C8 20.4 9.8 22 12 22C14.2 22 16 20.4 16 18.2C16 16.73 15.2 15.45 14 14.76Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M12 17.5V9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-bolt" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M13 2L4 14H11L10 22L20 9.5H13L13 2Z" fill="currentColor"></path><path d="M13 2L4 14H11L10 22L20 9.5H13L13 2Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-memory" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M2 8C2 6.895 2.895 6 4 6H20C21.105 6 22 6.895 22 8V15H2V8Z" fill="currentColor"></path><path d="M2 8C2 6.895 2.895 6 4 6H20C21.105 6 22 6.895 22 8V15H2V8Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M6 9.5V11.5M10 9.5V11.5M14 9.5V11.5M18 9.5V11.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M4 15V18M8 15V18M12 15V18M16 15V18M20 15V18" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-cpu" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M6 9C6 7.343 7.343 6 9 6H15C16.657 6 18 7.343 18 9V15C18 16.657 16.657 18 15 18H9C7.343 18 6 16.657 6 15V9Z" fill="currentColor"></path><path d="M6 9C6 7.343 7.343 6 9 6H15C16.657 6 18 7.343 18 9V15C18 16.657 16.657 18 15 18H9C7.343 18 6 16.657 6 15V9Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M10 11C10 10.448 10.448 10 11 10H13C13.552 10 14 10.448 14 11V13C14 13.552 13.552 14 13 14H11C10.448 14 10 13.552 10 13V11Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M9.5 2.5V6M14.5 2.5V6M9.5 18V21.5M14.5 18V21.5M2.5 9.5H6M2.5 14.5H6M18 9.5H21.5M18 14.5H21.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-disk" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M2 9C2 7.343 3.343 6 5 6H19C20.657 6 22 7.343 22 9V15C22 16.657 20.657 18 19 18H5C3.343 18 2 16.657 2 15V9Z" fill="currentColor"></path><path d="M2 9C2 7.343 3.343 6 5 6H19C20.657 6 22 7.343 22 9V15C22 16.657 20.657 18 19 18H5C3.343 18 2 16.657 2 15V9Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M6 12H12.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M17.5 12H17.51" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-copy" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M8 10C8 8.895 8.895 8 10 8H18C19.105 8 20 8.895 20 10V18C20 19.105 19.105 20 18 20H10C8.895 20 8 19.105 8 18V10Z" fill="currentColor"></path><path d="M8 10C8 8.895 8.895 8 10 8H18C19.105 8 20 8.895 20 10V18C20 19.105 19.105 20 18 20H10C8.895 20 8 19.105 8 18V10Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M16 8V6C16 4.895 15.105 4 14 4H6C4.895 4 4 4.895 4 6V14C4 15.105 4.895 16 6 16H8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-check" viewBox="0 0 24 24" fill="none"><path d="M4.5 12.5L9.5 17.5L19.5 6.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-sun" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M16 12C16 14.209 14.209 16 12 16C9.791 16 8 14.209 8 12C8 9.791 9.791 8 12 8C14.209 8 16 9.791 16 12Z" fill="currentColor"></path><path d="M16 12C16 14.209 14.209 16 12 16C9.791 16 8 14.209 8 12C8 9.791 9.791 8 12 8C14.209 8 16 9.791 16 12Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M12 2V4M12 20V22M4.93 4.93L6.34 6.34M17.66 17.66L19.07 19.07M2 12H4M20 12H22M4.93 19.07L6.34 17.66M17.66 6.34L19.07 4.93" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-moon" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M21 12.79A9 9 0 1 1 11.21 3A7 7 0 0 0 21 12.79Z" fill="currentColor"></path><path d="M21 12.79A9 9 0 1 1 11.21 3A7 7 0 0 0 21 12.79Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-attach" viewBox="0 0 24 24" fill="none"><path d="M21.44 11.05L12.25 20.24A6 6 0 0 1 3.76 11.75L12.33 3.18A4 4 0 1 1 18 8.84L9.41 17.41A2 2 0 0 1 6.58 14.58L15.07 6.1" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-new-chat" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M21 11.5C21 16.194 16.971 20 12 20C10.8 20 9.65 19.78 8.6 19.37L4 20.5L5.2 16.8C3.83 15.34 3 13.5 3 11.5C3 6.806 7.029 3 12 3C16.971 3 21 6.806 21 11.5Z" fill="currentColor"></path><path d="M21 11.5C21 16.194 16.971 20 12 20C10.8 20 9.65 19.78 8.6 19.37L4 20.5L5.2 16.8C3.83 15.34 3 13.5 3 11.5C3 6.806 7.029 3 12 3C16.971 3 21 6.806 21 11.5Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M12 8.5V14.5M9 11.5H15" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-download" viewBox="0 0 24 24" fill="none"><path d="M4 15V17C4 18.657 5.343 20 7 20H17C18.657 20 20 18.657 20 17V15" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M12 4V14M12 14L8 10M12 14L16 10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-settings" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M12.22 2H11.78A2 2 0 0 0 9.78 4V4.18A2 2 0 0 1 8.78 5.91L8.35 6.16A2 2 0 0 1 6.35 6.16L6.2 6.08A2 2 0 0 0 3.47 6.81L3.25 7.19A2 2 0 0 0 3.98 9.92L4.13 10.02A2 2 0 0 1 5.13 11.74V12.25A2 2 0 0 1 4.13 13.99L3.98 14.08A2 2 0 0 0 3.25 16.81L3.47 17.19A2 2 0 0 0 6.2 17.92L6.35 17.84A2 2 0 0 1 8.35 17.84L8.78 18.09A2 2 0 0 1 9.78 19.82V20A2 2 0 0 0 11.78 22H12.22A2 2 0 0 0 14.22 20V19.82A2 2 0 0 1 15.22 18.09L15.65 17.84A2 2 0 0 1 17.65 17.84L17.8 17.92A2 2 0 0 0 20.53 17.19L20.75 16.8A2 2 0 0 0 20.02 14.07L19.87 13.99A2 2 0 0 1 18.87 12.25V11.75A2 2 0 0 1 19.87 10.01L20.02 9.92A2 2 0 0 0 20.75 7.19L20.53 6.81A2 2 0 0 0 17.8 6.08L17.65 6.16A2 2 0 0 1 15.65 6.16L15.22 5.91A2 2 0 0 1 14.22 4.18V4A2 2 0 0 0 12.22 2Z" fill="currentColor"></path><path d="M12.22 2H11.78A2 2 0 0 0 9.78 4V4.18A2 2 0 0 1 8.78 5.91L8.35 6.16A2 2 0 0 1 6.35 6.16L6.2 6.08A2 2 0 0 0 3.47 6.81L3.25 7.19A2 2 0 0 0 3.98 9.92L4.13 10.02A2 2 0 0 1 5.13 11.74V12.25A2 2 0 0 1 4.13 13.99L3.98 14.08A2 2 0 0 0 3.25 16.81L3.47 17.19A2 2 0 0 0 6.2 17.92L6.35 17.84A2 2 0 0 1 8.35 17.84L8.78 18.09A2 2 0 0 1 9.78 19.82V20A2 2 0 0 0 11.78 22H12.22A2 2 0 0 0 14.22 20V19.82A2 2 0 0 1 15.22 18.09L15.65 17.84A2 2 0 0 1 17.65 17.84L17.8 17.92A2 2 0 0 0 20.53 17.19L20.75 16.8A2 2 0 0 0 20.02 14.07L19.87 13.99A2 2 0 0 1 18.87 12.25V11.75A2 2 0 0 1 19.87 10.01L20.02 9.92A2 2 0 0 0 20.75 7.19L20.53 6.81A2 2 0 0 0 17.8 6.08L17.65 6.16A2 2 0 0 1 15.65 6.16L15.22 5.91A2 2 0 0 1 14.22 4.18V4A2 2 0 0 0 12.22 2Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M15 12C15 13.6569 13.6569 15 12 15C10.3431 15 9 13.6569 9 12C9 10.3431 10.3431 9 12 9C13.6569 9 15 10.3431 15 12Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-stop" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M5 8C5 6.343 6.343 5 8 5H16C17.657 5 19 6.343 19 8V16C19 17.657 17.657 19 16 19H8C6.343 19 5 17.657 5 16V8Z" fill="currentColor"></path><path d="M5 8C5 6.343 6.343 5 8 5H16C17.657 5 19 6.343 19 8V16C19 17.657 17.657 19 16 19H8C6.343 19 5 17.657 5 16V8Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-send" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M21 3L2 10L10 13.5L13.5 21L21 3Z" fill="currentColor"></path><path d="M21 3L2 10L10 13.5L13.5 21L21 3Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M10 13.5L21 3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-thinking" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M12 2.5C8.41 2.5 5.5 5.41 5.5 9C5.5 11.3 6.7 13.3 8.5 14.5V16.5C8.5 17.05 8.95 17.5 9.5 17.5H14.5C15.05 17.5 15.5 17.05 15.5 16.5V14.5C17.3 13.3 18.5 11.3 18.5 9C18.5 5.41 15.59 2.5 12 2.5Z" fill="currentColor"></path><path d="M12 2.5C8.41 2.5 5.5 5.41 5.5 9C5.5 11.3 6.7 13.3 8.5 14.5V16.5C8.5 17.05 8.95 17.5 9.5 17.5H14.5C15.05 17.5 15.5 17.05 15.5 16.5V14.5C17.3 13.3 18.5 11.3 18.5 9C18.5 5.41 15.59 2.5 12 2.5Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M9.5 20.5H14.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-chevron" viewBox="0 0 24 24" fill="none"><path d="M6 9L12 15L18 9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-trash" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M5 6L6 19C6.08 20.1 7 21 8.1 21H15.9C17 21 17.92 20.1 18 19L19 6H5Z" fill="currentColor"></path><path d="M5 6L6 19C6.08 20.1 7 21 8.1 21H15.9C17 21 17.92 20.1 18 19L19 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M3 6H21" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M9 6V4.5C9 3.672 9.672 3 10.5 3H13.5C14.328 3 15 3.672 15 4.5V6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M10 10.5V16.5M14 10.5V16.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-warning" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M10.24 3.99L2.4 17.5C1.62 18.83 2.58 20.5 4.12 20.5H19.88C21.42 20.5 22.38 18.83 21.6 17.5L13.76 3.99C12.98 2.66 11.02 2.66 10.24 3.99Z" fill="currentColor"></path><path d="M10.24 3.99L2.4 17.5C1.62 18.83 2.58 20.5 4.12 20.5H19.88C21.42 20.5 22.38 18.83 21.6 17.5L13.76 3.99C12.98 2.66 11.02 2.66 10.24 3.99Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M12 9V13M12 16.5H12.01" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-error" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M22 12C22 17.5228 17.5228 22 12 22C6.47715 22 2 17.5228 2 12C2 6.47715 6.47715 2 12 2C17.5228 2 22 6.47715 22 12Z" fill="currentColor"></path><path d="M22 12C22 17.5228 17.5228 22 12 22C6.47715 22 2 17.5228 2 12C2 6.47715 6.47715 2 12 2C17.5228 2 22 6.47715 22 12Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M15 9L9 15M9 9L15 15" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol></svg>
 <header class="st-header">
-  <span class="st-header__brand">Qwen4-35B-A3B</span><span class="st-header__host" id="host">PS5</span>
+  <span class="st-header__brand" id="hdr-brand">Qwen4-35B-A3B</span><span class="st-header__host" id="host">PS5</span>
   <nav class="st-tabs" role="tablist" aria-label="Views">
     <button class="st-tab" role="tab" data-tab="chat" aria-selected="true"><svg class="st-icon st-icon--sm"><use href="#i-chat"/></svg>Chat</button>
     <button class="st-tab" role="tab" data-tab="monitor" aria-selected="false"><svg class="st-icon st-icon--sm"><use href="#i-activity"/></svg>Monitor</button>
@@ -1114,6 +1124,7 @@ main{flex:1;min-height:0;display:flex}.view{flex:1;min-height:0;display:flex;fle
   </nav>
   <span class="st-header__spacer"></span>
   <select id="hdr-model" class="st-model-sel" aria-label="Switch model" title="Switch active PS5 model or mode" hidden></select>
+  <button type="button" id="hdr-ablit" class="st-ablit-pill" title="Uncensored mode is active engine-wide (all chats &amp; API) — click to manage in Monitor" hidden><span class="st-ablit-pill__dot"></span><span>Uncensored</span></button>
   <span class="st-pill" id="pill" data-state="idle" role="status" aria-live="polite"><span class="st-pill__dot"></span><span id="pill-text">Connecting&hellip;</span></span>
   <button class="st-btn st-btn--icon" id="theme-btn" title="Light / dark" aria-label="Switch between light and dark"><svg class="st-icon"><use id="theme-icon" href="#i-moon"/></svg></button>
 </header>
@@ -1461,6 +1472,62 @@ $("hdr-model").onchange = () => {
 };
 $("restart-btn").onclick = () => switchModel("restart");
 
+// ---------------------------------------------------------------- uncensored (abliteration) toggle
+let ablitBusy = false;
+let ablitState = null;
+function syncAblitUI(ab, busy, activeMeta) {
+  if (ab && typeof ab === "object") ablitState = ab;
+  else if (ab === null) ablitState = null;
+  const cur = ablitState;
+  const avail = !!(cur && cur.available);
+  const on = !!(cur && cur.enabled);
+  const dis = ablitBusy || !!switchingTo || !!busy;
+  const metaAblit = (activeMeta && activeMeta.ablit_info) || {};
+  const layers = (cur && cur.layers) || metaAblit.layers || 26;
+  const srcLabel = (cur && cur.source) || metaAblit.source || "rank-2 abliteration";
+  const hb = $("hdr-ablit");
+  if (hb) hb.hidden = !(avail && on);
+  const mc = $("ablit-card");
+  if (mc) {
+    mc.disabled = dis;
+    mc.dataset.active = on ? "true" : "false";
+    mc.setAttribute("aria-pressed", on ? "true" : "false");
+    mc.title = dis && busy ? "Wait for active generation to finish before toggling Uncensored mode" : (on ? `Uncensored mode ON globally (${layers} layers, scale ${cur.scale ?? 1}) — click to restore stock weights` : "Enable engine-wide Uncensored mode for all chats & API calls (clears KV cache)");
+    const nm = $("ablit-card-name");
+    if (nm) nm.textContent = on ? "Uncensored · ON" : "Uncensored · Off";
+    const dt = $("ablit-card-dot");
+    if (dt) dt.hidden = !on;
+    const bg = $("ablit-card-badge");
+    if (bg) bg.textContent = dis && busy ? "Busy · Wait for request" : (on ? `Active · All API & Chats` : `Engine-wide · ${layers}L · Instant`);
+    const ds = $("ablit-card-desc");
+    if (ds) ds.textContent = on ? `${srcLabel} active across every chat & API call. Click to restore stock weights.` : `Applies ${srcLabel} to all chats & API calls. Clears KV cache & isolates disk sessions.`;
+  }
+}
+async function toggleAblit() {
+  if (ablitBusy || switchingTo || !ablitState || !ablitState.available) return;
+  const next = !ablitState.enabled;
+  ablitBusy = true;
+  syncAblitUI(ablitState, false);
+  try {
+    const r = await fetch("/api/ablit", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({enabled: next})});
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || j.ok === false) {
+      toast("warn", "Cannot toggle Uncensored mode", j.error || `HTTP ${r.status}`, 4500);
+      return;
+    }
+    ablitState = {available: j.available !== false, enabled: !!j.enabled, scale: j.scale ?? (j.enabled ? 1 : 0), layers: j.layers ?? (ablitState.layers || 26), source: j.source || ablitState.source || ""};
+    toast(ablitState.enabled ? "warn" : "success", ablitState.enabled ? "Uncensored mode ON (engine-wide)" : "Uncensored mode OFF", ablitState.enabled ? "Rank-2 abliteration active for all chats & API calls; KV cache cleared & disk sessions isolated." : "Stock weights restored for all chats & API calls; KV cache cleared.", 4000);
+  } catch (e) {
+    toast("error", "Toggle failed", e.message || String(e), 4500);
+  } finally {
+    ablitBusy = false;
+    const stD = window.__stats || {}, L = stD.live || {}, eng = stD.engine || {};
+    const activeMeta = (stD.models || []).find((m) => m.id === eng.active_target) || null;
+    syncAblitUI(ablitState, L.state === "reading" || L.state === "generating" || (L.queued || 0) > 0, activeMeta);
+  }
+}
+if ($("hdr-ablit")) $("hdr-ablit").onclick = () => { const t = document.querySelector('.st-tab[data-tab="monitor"]'); if (t) t.click(); };
+
 // ---------------------------------------------------------------- render
 function render(d) {
   window.__stats = d;
@@ -1478,14 +1545,19 @@ function render(d) {
   const models = Array.isArray(d.models) ? d.models : [];
   const eng = d.engine || {};
   const activeTarget = eng.active_target || "";
-  if (models.length) {
+  const activeMeta = models.find((m) => m.id === activeTarget) || null;
+  if (activeMeta && $("hdr-brand")) $("hdr-brand").textContent = activeMeta.label;
+  const isBusy = L.state === "reading" || L.state === "generating" || (L.queued || 0) > 0;
+  syncAblitUI(up.ablit || eng.ablit || null, isBusy, activeMeta);
+  const visibleModels = models.filter((m) => m.available || m.id === activeTarget || !m.hide_when_missing);
+  if (visibleModels.length) {
     const sel = $("hdr-model");
     if (sel) {
       sel.hidden = false;
-      const sig = models.map((m) => `${m.id}:${m.available ? 1 : 0}`).join("|") + "|" + activeTarget;
+      const sig = visibleModels.map((m) => `${m.id}:${m.available ? 1 : 0}`).join("|") + "|" + activeTarget;
       if (sel._sig !== sig) {
         sel._sig = sig;
-        sel.innerHTML = models.map((m) => `<option value="${esc(m.id)}"${m.id === activeTarget ? " selected" : ""}${m.available ? "" : " disabled"}>${esc(m.label)}${m.available ? "" : " (missing)"}</option>`).join("");
+        sel.innerHTML = visibleModels.map((m) => `<option value="${esc(m.id)}"${m.id === activeTarget ? " selected" : ""}${m.available ? "" : " disabled"}>${esc(m.label)}${m.available ? "" : " (not installed)"}</option>`).join("");
       }
       sel.disabled = !!switchingTo;
     }
@@ -1493,12 +1565,14 @@ function render(d) {
     if (card && grid) {
       card.hidden = false;
       $("restart-btn").disabled = !!switchingTo;
-      $("ctrl-sub").textContent = switchingTo ? `Switching to ${switchingTo}…` : (activeTarget ? `Active: ${activeTarget}` : "Switch models or modes directly on the PS5");
-      const gsig = models.map((m) => `${m.id}:${m.available ? 1 : 0}:${m.label}:${m.badge}`).join("|") + "|" + activeTarget + "|" + (switchingTo ? 1 : 0);
+      $("ctrl-sub").textContent = switchingTo ? `Switching to ${switchingTo}…` : (activeTarget ? `Active: ${activeMeta ? activeMeta.label : activeTarget}` : "Switch models or modes directly on the PS5");
+      const ablitAvail = !!(ablitState && ablitState.available);
+      const gsig = visibleModels.map((m) => `${m.id}:${m.available ? 1 : 0}:${m.label}:${m.badge}`).join("|") + "|" + activeTarget + "|" + (switchingTo ? 1 : 0) + "|" + (ablitAvail ? 1 : 0);
       if (grid._sig !== gsig) {
         grid._sig = gsig;
         const QWEN_PATH = "M19.713 2.825h-5.907c0-.251-.066-.503-.196-.728L12.819.728A1.46 1.46 0 0 0 11.559 0h-1.58c-.52 0-1 .275-1.26.728l-2.42 4.19a1.45 1.45 0 0 0 0 1.453l.791 1.37c.26.448.74.727 1.26.727h11.36c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451l-.79-1.37a1.46 1.46 0 0 0-1.26-.728zM.195 9.905l2.951 5.115a1.46 1.46 0 0 0-.531.531l-.791 1.37a1.45 1.45 0 0 0 0 1.452l.79 1.37c.26.448.74.727 1.26.727h4.84c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451L5.086 7.083a1.46 1.46 0 0 0-1.26-.728h-1.58c-.52 0-1 .276-1.26.728l-.79 1.37a1.45 1.45 0 0 0 0 1.452m15.888 13.367 2.951-5.115c.217.125.469.196.728.196h1.582c.52 0 1-.275 1.26-.728l.79-1.37a1.45 1.45 0 0 0 0-1.451l-2.42-4.191a1.46 1.46 0 0 0-1.259-.728h-1.582c-.52 0-1 .276-1.259.728l-5.678 9.838a1.45 1.45 0 0 0 0 1.452l.79 1.37c.26.448.74.727 1.26.727h1.582c.52 0 1-.275 1.26-.728z";
         const ZAI_PATH = "M12.105 2L9.927 4.953H.653L2.83 2h9.276zM23.254 19.048L21.078 22h-9.242l2.174-2.952h9.244zM24 2L9.264 22H0L14.736 2H24z";
+        const DEEPSEEK_PATH = "M20.6 7.4c-.6-1.1-1.9-1.5-2.9-.8-.6.4-1.1 1-1.6 1.7-.7-.9-1.8-1.6-3.1-1.9-2.7-.6-5.7.6-7.6 3.1-1.2 1.6-1.8 3.6-1.4 5.5.4 2.1 2.2 3.8 4.6 4.4 2.8.7 6.1-.2 8.2-2.2 1.6-1.5 2.5-3.6 2.8-5.7.7-.5 1.4-1.3 1.6-2.2.2-.7 0-1.4-.6-1.9zm-8.9 7.8c-.7 0-1.2-.5-1.2-1.2s.5-1.2 1.2-1.2 1.2.5 1.2 1.2-.5 1.2-1.2 1.2z";
         const BG_ICO = {
           bolt: (cls, col) => `<svg class="${cls}" viewBox="0 0 24 24" fill="${col}" xmlns="http://www.w3.org/2000/svg"><path d="M13 2L4 14h7l-1 8 10-12.5h-7L13 2z"/></svg>`,
           spark: (cls, col) => `<svg class="${cls}" viewBox="0 0 24 24" fill="${col}" xmlns="http://www.w3.org/2000/svg"><path d="M12 2l2.2 6.8L21 11l-6.8 2.2L12 20l-2.2-6.8L3 11l6.8-2.2L12 2z"/></svg>`,
@@ -1506,17 +1580,23 @@ function render(d) {
           gem: (cls, col) => `<svg class="${cls}" viewBox="0 0 24 24" fill="none" stroke="${col}" stroke-width="1.9" stroke-linejoin="round" xmlns="http://www.w3.org/2000/svg"><path d="M6 3h12l4 6-10 12L2 9l4-6z" fill="${col}" fill-opacity=".22"/><path d="M2 9h20M12 21L8 9l4-6 4 6-4 12z"/></svg>`,
           hour: (cls, col) => `<svg class="${cls}" viewBox="0 0 24 24" fill="none" stroke="${col}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" xmlns="http://www.w3.org/2000/svg"><path d="M6 2h12M6 22h12M7 2v4a5 5 0 0 0 5 5 5 5 0 0 0 5-5V2M7 22v-4a5 5 0 0 1 5-5 5 5 0 0 1 5 5v4" fill="${col}" fill-opacity=".16"/></svg>`,
         };
-        const modelIcon = (id) => {
-          const s = String(id || "").toLowerCase(), u = s.replace(/[^a-z0-9]/g, "_");
-          if (s.includes("flash-next") || s === "qfn") {
+        const modelIcon = (m) => {
+          const id = typeof m === "string" ? m : (m && m.id) || "";
+          const fam = (m && m.family ? String(m.family) : "").toLowerCase();
+          const s = String(id).toLowerCase(), u = s.replace(/[^a-z0-9]/g, "_");
+          if (fam === "deepseek" || s.includes("ds41") || s.includes("deepseek")) {
+            return {family: "deepseek", bg: BG_ICO.gem("bg-l", "#38bdf8") + BG_ICO.spark("bg-r", "#60a5fa") + BG_ICO.bulb("bg-s", "#818cf8"),
+              svg: `<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="ga_${u}" x1="2" y1="3" x2="22" y2="21" gradientUnits="userSpaceOnUse"><stop stop-color="#38bdf8"/><stop offset=".55" stop-color="#3b82f6"/><stop offset="1" stop-color="#6366f1"/></linearGradient></defs><path d="${DEEPSEEK_PATH}" fill="url(#ga_${u})"/></svg>`};
+          }
+          if (fam === "qfn" || s.includes("flash-next") || s === "qfn") {
             return {family: "qfn", bg: BG_ICO.bolt("bg-l", "#38bdf8") + BG_ICO.spark("bg-r", "#818cf8"),
               svg: `<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="ga_${u}" x1="2" y1="1" x2="22" y2="23" gradientUnits="userSpaceOnUse"><stop stop-color="#38bdf8"/><stop offset="1" stop-color="#6366f1"/></linearGradient></defs><path d="${QWEN_PATH}" fill="url(#ga_${u})"/></svg>`};
           }
-          if (s.includes("glm")) {
+          if (fam === "glm" || s.includes("glm")) {
             return {family: "glm", bg: BG_ICO.gem("bg-l", "#2dd4bf") + BG_ICO.hour("bg-r", "#60a5fa"),
               svg: `<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="ga_${u}" x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse"><stop stop-color="#2dd4bf"/><stop offset="1" stop-color="#2563eb"/></linearGradient></defs><path d="${ZAI_PATH}" fill="url(#ga_${u})" fill-rule="evenodd"/></svg>`};
           }
-          if (s.includes("qwen")) {
+          if (fam === "qwen4" || s.includes("qwen")) {
             const hybrid = s.includes("hybrid"), k4 = s.includes("k4");
             const c1 = hybrid ? "#818cf8" : "#615ced", c2 = k4 ? "#a855f7" : "#4f46e5";
             const bg = !hybrid && k4 ? (BG_ICO.bolt("bg-l", "#f59e0b") + BG_ICO.bolt("bg-r", "#f59e0b") + BG_ICO.bolt("bg-s", "#fbbf24"))
@@ -1525,23 +1605,44 @@ function render(d) {
               : (BG_ICO.gem("bg-l", "#e879f9") + BG_ICO.bulb("bg-r", "#c084fc") + BG_ICO.hour("bg-s", "#f59e0b"));
             return {family: "qwen4", bg, svg: `<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="ga_${u}" x1="2" y1="1" x2="22" y2="23" gradientUnits="userSpaceOnUse"><stop stop-color="${c1}"/><stop offset="1" stop-color="${c2}"/></linearGradient></defs><path d="${QWEN_PATH}" fill="url(#ga_${u})"/></svg>`};
           }
-          return {family: "other", bg: "", svg: `<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.8" opacity=".65"/><path d="M12 6.5L13.8 10.2L17.5 12L13.8 13.8L12 17.5L10.2 13.8L6.5 12L10.2 10.2L12 6.5Z" fill="currentColor" opacity=".85"/></svg>`};
+          return {family: fam || "other", bg: "", svg: `<svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.8" opacity=".65"/><path d="M12 6.5L13.8 10.2L17.5 12L13.8 13.8L12 17.5L10.2 13.8L6.5 12L10.2 10.2L12 6.5Z" fill="currentColor" opacity=".85"/></svg>`};
         };
-        grid.innerHTML = models.map((m) => {
-          const mm = modelIcon(m.id);
+        const capPills = (m) => {
+          const c = m.capabilities;
+          if (!c || typeof c !== "object") return "";
+          const out = [];
+          if (c.ctx) out.push(`<span class="model-btn__cap">${esc(c.ctx)}</span>`);
+          if (c.vision) out.push(`<span class="model-btn__cap">Vision</span>`);
+          if (c.mtp) out.push(`<span class="model-btn__cap">MTP</span>`);
+          if (c.ablit) out.push(`<span class="model-btn__cap model-btn__cap--ablit">Uncensored</span>`);
+          return out.length ? `<span class="model-btn__caps">${out.join("")}</span>` : "";
+        };
+        const ablitCardHtml = ablitAvail ? `<span class="model-grid__sep" aria-hidden="true"></span><button type="button" id="ablit-card" class="model-btn" data-family="ablit" data-active="false" aria-pressed="false">
+            <span class="model-btn__hero">
+              <span class="model-btn__bg" aria-hidden="true">${BG_ICO.bolt("bg-l", "#fb7185")}${BG_ICO.spark("bg-r", "#f97316")}${BG_ICO.spark("bg-s", "#f43f5e")}</span>
+              <span class="model-btn__art" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="ga_ablit" x1="3" y1="2" x2="21" y2="22" gradientUnits="userSpaceOnUse"><stop stop-color="#fb7185"/><stop offset=".55" stop-color="#e11d48"/><stop offset="1" stop-color="#f97316"/></linearGradient></defs><path d="M7 11V7a5 5 0 0 1 9.58-2" stroke="url(#ga_ablit)" stroke-width="2.2" stroke-linecap="round"/><rect x="4" y="11" width="16" height="10" rx="3" fill="url(#ga_ablit)"/><circle cx="12" cy="15.5" r="1.5" fill="#0b0d12"/><path d="M12 16.5v2.2" stroke="#0b0d12" stroke-width="1.8" stroke-linecap="round"/></svg></span>
+              <span class="model-btn__title"><span class="model-btn__name" id="ablit-card-name">Uncensored · Off</span><span class="model-btn__dot" id="ablit-card-dot" title="Active" hidden></span></span>
+            </span>
+            <span class="model-btn__details"><span class="model-btn__details-in"><span class="model-btn__badge" id="ablit-card-badge">Engine-wide · Instant</span><span class="model-btn__desc" id="ablit-card-desc">Applies rank-2 abliteration to all chats &amp; API calls. Clears KV cache &amp; isolates disk sessions.</span></span></span>
+          </button>` : "";
+        grid.innerHTML = visibleModels.map((m) => {
+          const mm = modelIcon(m);
           const active = m.id === activeTarget;
-          return `<button type="button" class="model-btn" data-target="${esc(m.id)}" data-family="${mm.family}" data-active="${active}" ${(!m.available || switchingTo) ? "disabled" : ""}>
+          const missTip = (!m.available && Array.isArray(m.missing_files) && m.missing_files.length) ? ` title="Not installed — missing: ${esc(m.missing_files.join(', '))}"` : "";
+          return `<button type="button" class="model-btn" data-target="${esc(m.id)}" data-family="${mm.family}" data-active="${active}"${missTip} ${(!m.available || switchingTo) ? "disabled" : ""}>
             <span class="model-btn__hero">
               ${mm.bg ? `<span class="model-btn__bg" aria-hidden="true">${mm.bg}</span>` : ""}
               <span class="model-btn__art" aria-hidden="true">${mm.svg}</span>
               <span class="model-btn__title"><span class="model-btn__name">${esc(m.label)}</span>${active ? '<span class="model-btn__dot" title="Active"></span>' : ""}</span>
             </span>
-            <span class="model-btn__details"><span class="model-btn__details-in"><span class="model-btn__badge">${esc(m.badge)}</span><span class="model-btn__desc">${esc(m.desc)}</span></span></span>
+            <span class="model-btn__details"><span class="model-btn__details-in"><span class="model-btn__badge">${esc(m.available ? m.badge : "Not installed")}</span>${capPills(m)}<span class="model-btn__desc">${esc(m.desc)}</span></span></span>
           </button>`;
-        }).join("");
-        for (const b of grid.querySelectorAll(".model-btn")) {
+        }).join("") + ablitCardHtml;
+        for (const b of grid.querySelectorAll(".model-btn[data-target]")) {
           b.onclick = () => { if (b.dataset.target !== activeTarget) switchModel(b.dataset.target); };
         }
+        if ($("ablit-card")) $("ablit-card").onclick = toggleAblit;
+        syncAblitUI(ablitState, isBusy, activeMeta);
       }
     }
   }
@@ -1693,7 +1794,17 @@ function render(d) {
   const visStr = visionOK ? "Text, code, image & video input (GPU ViT enabled)" : "Text & code input (vision=0)";
   const isQfn = activeTarget === "qwen-flash-next" || (up.model || "").includes("flash-next");
   const isGlm = activeTarget === "glm" || (up.model || "").includes("glm");
-  facts($("facts-engine"), isQfn ? [
+  const isDs41 = activeTarget === "ds41" || (up.model || "").toLowerCase().includes("deepseek");
+  facts($("facts-engine"), isDs41 ? [
+    ["Model", "DeepSeek-V4.1-Flash-1214 · 763B MoE (8B prefill / 16B decode active), 20L encoder + 20L decoder, 384 routed experts (top-6) + 1 shared + 2× Engram n-gram tables"],
+    ["Weights", `hVQ 1.6 bpw (${eng.pack || "ds41_hvq16"}) + MXFP4 Engram · 8.1 GiB GDDR6 pool + /dev/ps5lowmem L2 + io_uring NVMe streaming`],
+    ["Served as", up.model || "deepseek-v4.1-flash-1214-ps5"],
+    ["Context", `${ctx ? fmt(ctx) : "1,048,576"} max tokens · 2-tier compressed sparse KV (4 source layers, top-512 indexer)`],
+    ["Speculative decoding", mtpOn ? `DSpark 3-stage MTP (block=5) · batched SSD verify${mtpPct != null ? ` · last request ${fmt(mtpPct, 1)}% accepted` : ""}` : "Off"],
+    ["Abliteration", ablitState && ablitState.available ? `${ablitState.enabled ? "ON" : "Off"} · ${ablitState.source || "mrfakename rank-2 (40L)"}` : "Not loaded"],
+    ["Engine", "ds41_flash_decode · Vulkan compute on RADV/ACO · 8-dim E4M3 LDS codebook"],
+    ["Dashboard running since", st.started ? st.started.replace("T", " ") : null],
+  ] : isQfn ? [
     ["Model", "Qwen3.8-Flash-Next · 125B MoE (6B active), 48 layers (36 GDN + 12 QSA), 512 routed experts (top-10) + 1 shared + PLE n-gram"],
     ["Weights", `EXL3 3.18bpw (${eng.pack || "experts_exl3.pack"}) · NVMe streaming + /dev/ps5lowmem tier · cache-aware routing + prefetch`],
     ["Served as", up.model || "qwen3.8-flash-next-ps5"],
@@ -1754,7 +1865,7 @@ async function copyText(text, btn) {
   try {
     if (!navigator.clipboard || !window.isSecureContext) throw new Error("no async clipboard");
     await navigator.clipboard.writeText(text);
-  } catch (e) {                                   // plain http (not a secure context): no async clipboard
+  } catch (e) {                                   // plain http over LAN/VPN: no async clipboard
     const ta = document.createElement("textarea");
     ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0"; document.body.appendChild(ta);
     ta.select(); document.execCommand("copy"); ta.remove();

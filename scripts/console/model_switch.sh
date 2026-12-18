@@ -3,6 +3,7 @@
 # All modes launch the unified Strata dashboard (qwen4_dash_rs) on :8080 so model switching works everywhere.
 # Usage:
 #   bash scripts/console/model_switch.sh glm                # GLM-5.3-Flash (glm2rl2, served production config)  (GLM_PACK=glm205 for the public pack)
+#   bash scripts/console/model_switch.sh ds41               # DeepSeek-V4.1-Flash-1214 (hVQ 1.6bpw + MXFP4 Engram + DSpark + runtime ablit)
 #   bash scripts/console/model_switch.sh qwen-flash-next    # Qwen3.8-Flash-Next 125B (EXL3 3.18bpw, S35 config)
 #   bash scripts/console/model_switch.sh qwen4-resident     # Qwen4-35B-A3B 2.65bpw K6 trunk (100% GPU-resident + MTP)
 #   bash scripts/console/model_switch.sh qwen4-resident-k4  # Qwen4-35B-A3B 2.65bpw K4 trunk (+346 MiB KV, faster decode)
@@ -14,15 +15,24 @@ set -euo pipefail
 
 MODE="${1:-status}"
 
-if [ "$MODE" != "status" ]; then
+if [ "$MODE" != "status" ] && [ "${PS5LM_SWITCH_LOCKED:-0}" != "1" ]; then
   exec 9>/tmp/ps5lm_switch.lock
   if ! flock -n 9; then
     echo "ERROR: another model switch is already in progress; refusing to race on GPU memory." >&2
     exit 1
   fi
+  export PS5LM_SWITCH_LOCKED=1
 fi
 
 stop_all() {
+  for pidf in /tmp/ps5lm_qwen4_sup.pid /tmp/ps5lm_ds41_sup.pid; do
+    if [ -f "$pidf" ]; then
+      local sup_pid
+      sup_pid=$(cat "$pidf" 2>/dev/null || true)
+      rm -f "$pidf"
+      [ -n "$sup_pid" ] && [ "$sup_pid" != "$$" ] && sudo kill "$sup_pid" 2>/dev/null || true
+    fi
+  done
   # Stop ps5lm_server.py first so it sends Q to flash_decode (saves residency & frees hugetlb slab cleanly)
   local qfn_srv
   qfn_srv=$(pgrep -f '^(/usr/bin/)?python3 [^ ]*tools/ps5lm_server\.py' || true)
@@ -36,10 +46,10 @@ stop_all() {
       sleep 1
     done
   fi
-  local pat='^(sudo )?/[^ ]*/((glm|qwen4)_)?(flash_)?decode( |$)'
+  local pat='^(sudo )?/[^ ]*/((glm|qwen4|ds41)_)?(flash_)?decode( |$)'
   for p in $(pgrep -f "$pat" || true) \
-           $(pgrep -f '^(/usr/bin/)?python3 [^ ]*tools/(glm|qwen4|ps5lm)_server\.py' || true) \
-           $(pgrep -f '^(/usr/bin/)?python3 [^ ]*tools/(glm|qwen4|ps5lm)_dash\.py' || true) \
+           $(pgrep -f '^(/usr/bin/)?python3 [^ ]*tools/(glm|qwen4|ds41|ps5lm)_server\.py' || true) \
+           $(pgrep -f '^(/usr/bin/)?python3 [^ ]*tools/(glm|qwen4|ds41|ps5lm)_dash\.py' || true) \
            $(pgrep -f '^/[^ ]*/(glm|qwen4)_dash_rs( |$)' || true); do
     [ "$p" = "$$" ] && continue
     sudo kill "$p" 2>/dev/null || true
@@ -48,6 +58,9 @@ stop_all() {
     pgrep -f "$pat" >/dev/null || break
     sleep 1
   done
+  if [ -f "$HOME/.config/ps5lm/model_switch.local.sh" ]; then
+    bash "$HOME/.config/ps5lm/model_switch.local.sh" stop >/dev/null 2>&1 || true
+  fi
   # Release any leftover hugetlb pages from flash_decode before draining TTM
   if [ -x /home/steam/ps5lm/src/scripts/console/preflight.sh ]; then
     bash /home/steam/ps5lm/src/scripts/console/preflight.sh --fix >/dev/null 2>&1 || true
@@ -79,7 +92,7 @@ start_unified_dash() {
 case "$MODE" in
   status)
     echo "=== Active Processes ==="
-    ps auxww | grep -E '((glm|qwen4|ps5lm)_(flash_decode|server|dash)|/flash_decode)' | grep -v grep || echo "(none)"
+    ps auxww | grep -E '((glm|qwen4|ds41|ps5lm)_(flash_decode|server|dash)|/flash_decode)' | grep -v grep || echo "(none)"
     echo "=== Memory ==="
     free -h
     echo "=== Disk ==="
@@ -125,11 +138,21 @@ case "$MODE" in
     stop_all
     sudo sysctl -w vm.nr_hugepages=0 >/dev/null 2>&1 || true
     mkdir -p /home/steam/ps5lm/qwen4/sessions
-    setsid -f python3 /home/steam/ps5lm/src/runtime-qwen4/tools/qwen4_server.py \
-      --model "$MODEL" --pack-dir "$MODEL" --pack "$PACK" --max-ctx 0 \
-      --bin "$BIN" --shaders /home/steam/ps5lm/build-qwen4/shaders --port 8081 \
-      --engine-args "--mode resident --mtp --mtp-k 3 --mtp-gate -1 --kv-bits 4 --kv-store /home/steam/ps5lm/qwen4/sessions --kv-store-gb 16 --vision auto" \
-      >> /home/steam/ps5lm/qwen4/server.log 2>&1 < /dev/null 9>&-
+    setsid -f bash -c '
+      echo $$ > /tmp/ps5lm_qwen4_sup.pid
+      trap "rm -f /tmp/ps5lm_qwen4_sup.pid; exit 0" TERM INT
+      while [ -f /tmp/ps5lm_qwen4_sup.pid ] && [ "$(cat /tmp/ps5lm_qwen4_sup.pid 2>/dev/null)" = "$$" ]; do
+        python3 /home/steam/ps5lm/src/runtime-qwen4/tools/qwen4_server.py \
+          --model "'"$MODEL"'" --pack-dir "'"$MODEL"'" --pack "'"$PACK"'" --max-ctx 0 \
+          --bin "'"$BIN"'" --shaders /home/steam/ps5lm/build-qwen4/shaders --port 8081 \
+          --engine-args "--mode resident --mtp --mtp-k 3 --mtp-gate -1 --kv-bits 4 --kv-store /home/steam/ps5lm/qwen4/sessions --kv-store-gb 16 --vision auto --ablit auto"
+        rc=$?
+        [ -f /tmp/ps5lm_qwen4_sup.pid ] && [ "$(cat /tmp/ps5lm_qwen4_sup.pid 2>/dev/null)" = "$$" ] || break
+        echo "[watchdog] qwen4_server exited (rc=$rc) at $(date -Is); restarting in 3s..."
+        sudo pkill -f "qwen4_flash_decode --serve" 2>/dev/null || true
+        sleep 3
+      done
+    ' >> /home/steam/ps5lm/qwen4/server.log 2>&1 < /dev/null 9>&-
     sleep 2
     start_unified_dash "$MODEL" /home/steam/ps5lm/src/runtime-qwen4 /home/steam/ps5lm/qwen4/dash.jsonl /home/steam/ps5lm/qwen4/dash.log 1
     echo "Started $MODE on :8081 + unified dash on :8080 (log: ~/ps5lm/qwen4/server.log)"
@@ -151,7 +174,7 @@ case "$MODE" in
     setsid -f python3 /home/steam/ps5lm/src/runtime-qwen4/tools/qwen4_server.py \
       --model "$MODEL" --pack-dir "$MODEL" --pack "$PACK" --max-ctx 0 \
       --bin "$BIN" --shaders /home/steam/ps5lm/build-qwen4/shaders --port 8081 \
-      --engine-args "--mode hybrid --kv-reserve-mb 550 --mtp --mtp-k 3 --mtp-gate -1 --kv-bits 4 --kv-store /home/steam/ps5lm/qwen4/sessions --kv-store-gb 16 --vision auto" \
+      --engine-args "--mode hybrid --kv-reserve-mb 550 --mtp --mtp-k 3 --mtp-gate -1 --kv-bits 4 --kv-store /home/steam/ps5lm/qwen4/sessions --kv-store-gb 16 --vision auto --ablit auto" \
       >> /home/steam/ps5lm/qwen4/server.log 2>&1 < /dev/null 9>&-
     sleep 2
     start_unified_dash "$MODEL" /home/steam/ps5lm/src/runtime-qwen4 /home/steam/ps5lm/qwen4/dash.jsonl /home/steam/ps5lm/qwen4/dash.log 1
@@ -180,8 +203,43 @@ case "$MODE" in
     echo "Started qwen-flash-next on :8081 + unified dash on :8080 (log: ~/ps5lm/qfn_server.log)"
     ;;
 
+  ds41|ds41-hvq16|deepseek)
+    BIN="/home/steam/ps5lm/build-ds41/ds41_flash_decode"
+    MODEL="/home/steam/ps5lm/ds41"
+    PACK="${DS41_PACK:-ds41_hvq16}"
+    [ -x "$BIN" ] || { echo "ERROR: $BIN not built yet. Run: bash scripts/setup.sh build ds41" >&2; exit 1; }
+    [ -f "$MODEL/${PACK}.pack" ] || { echo "ERROR: $MODEL/${PACK}.pack missing." >&2; exit 1; }
+    [ -f "$MODEL/ds41_trunk_k4.safetensors" ] || { echo "ERROR: $MODEL/ds41_trunk_k4.safetensors missing." >&2; exit 1; }
+    [ -f "$MODEL/ds41_engram_mxfp4.bin" ] || { echo "ERROR: $MODEL/ds41_engram_mxfp4.bin missing." >&2; exit 1; }
+    echo "Switching to DeepSeek-V4.1-Flash-1214 ($PACK + MXFP4 Engram + DSpark MTP + runtime ablit, unified Strata dash)..."
+    stop_all
+    sudo sysctl -w vm.nr_hugepages=0 >/dev/null 2>&1 || true
+    mkdir -p "$MODEL/sessions"
+    setsid -f bash -c '
+      echo $$ > /tmp/ps5lm_ds41_sup.pid
+      trap "rm -f /tmp/ps5lm_ds41_sup.pid; exit 0" TERM INT
+      while [ -f /tmp/ps5lm_ds41_sup.pid ] && [ "$(cat /tmp/ps5lm_ds41_sup.pid 2>/dev/null)" = "$$" ]; do
+        python3 /home/steam/ps5lm/src/runtime-ds41/tools/ds41_server.py \
+          --model-dir "'"$MODEL"'" --bin "'"$BIN"'" \
+          --shaders /home/steam/ps5lm/build-ds41/shaders --port 8081 \
+          --ablit auto --dspark auto --route-bias "'"${DS41_ROUTE_BIAS:-0.35}"'"
+        rc=$?
+        [ -f /tmp/ps5lm_ds41_sup.pid ] && [ "$(cat /tmp/ps5lm_ds41_sup.pid 2>/dev/null)" = "$$" ] || break
+        echo "[watchdog] ds41_server exited (rc=$rc) at $(date -Is); restarting in 3s..."
+        sudo pkill -f "ds41_flash_decode --serve" 2>/dev/null || true
+        sleep 3
+      done
+    ' >> "$MODEL/server.log" 2>&1 < /dev/null 9>&-
+    sleep 2
+    start_unified_dash "$MODEL" /home/steam/ps5lm/src/runtime-ds41 "$MODEL/dash.jsonl" "$MODEL/dash.log" 1
+    echo "Started ds41 on :8081 + unified dash on :8080 (log: $MODEL/server.log)"
+    ;;
+
   *)
-    echo "Usage: $0 {status|stop|glm|qwen-flash-next|qwen4-resident|qwen4-resident-k4|qwen4-hybrid|qwen4-hybrid-k4}" >&2
+    if [ -f "$HOME/.config/ps5lm/model_switch.local.sh" ]; then
+      exec bash "$HOME/.config/ps5lm/model_switch.local.sh" "$MODE"
+    fi
+    echo "Usage: $0 {status|stop|glm|ds41|qwen-flash-next|qwen4-resident|qwen4-resident-k4|qwen4-hybrid|qwen4-hybrid-k4}" >&2
     exit 2
     ;;
 esac

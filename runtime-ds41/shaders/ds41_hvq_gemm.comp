@@ -1,0 +1,177 @@
+#version 460
+// ds41_hvq_gemm.comp -- wide-prefill routed experts over hVQ DQV3 payloads (same decode as ds41_hvq_mv.comp).
+// Pairs are grouped by expert into flat 64-pair tiles: ex[tile] = {slot addr lo, hi, tile pair base, tile pair count},
+// pairs[p] = {tok, k}. One workgroup per 64 rows x 1 tile (grid ceil(rows/64), total_tiles, 1); K steps of 32
+// (4 codebook indices per row) through LDS; value[r][c] = cb[idx][c%8] * gain[r] (gain applied once at the end).
+//   MODE_GATEUP=1: h[p][r] = bf16(silu(min(g,L)) * clamp(u,-L,L)), g = bf16(w1 . xn[tok]), u = bf16(w3 . xn[tok])
+//   MODE_GATEUP=0: part[tok*K + k][r] = bf16(w2 . h[p])
+// h and part are stored as bf16 bit patterns (u16): every value is on the bf16 grid already.
+#extension GL_GOOGLE_include_directive : require
+#include "ds41_common.glsl"
+#ifndef MODE_GATEUP
+#define MODE_GATEUP 1
+#endif
+#ifndef EXT_BIT
+#define EXT_BIT 0
+#endif
+layout(local_size_x = 256) in;
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer CB { f16vec4 v[]; };
+layout(push_constant, scalar) uniform PC {
+    uint64_t cb, ex, pairs, x, y;
+    uint rows, cols, off_a, off_b, K, pad;
+    float clamp_lim;
+} pc;
+const uint TS = 68u;
+shared float xt[32 * TS];
+shared float wa[32 * TS];
+#if MODE_GATEUP
+shared float wb[32 * TS];
+#endif
+
+// two-level hVQ decode, split so each level is issued one K step ahead of its use:
+// code_of (index bytes -> 12/13-bit code) and cb_of (codebook gather)
+uint code_of(uint64_t pay, uint row, uint i) {
+    const uint nidx = pc.cols >> 3, mrow = (nidx * 12u + 7u) >> 3;
+    const uint64_t ix = pay + 32ul + uint64_t(pc.rows) * 2ul;
+    U8 IX = U8(ix + uint64_t(row) * mrow);
+    const uint bp = (i * 12u) >> 3;
+    const uint w = uint(IX.v[bp]) | (uint(IX.v[bp + 1u]) << 8);
+    uint code = ((i & 1u) == 0u) ? (w & 0xFFFu) : (w >> 4);
+#if EXT_BIT
+    const uint prow = (nidx + 7u) >> 3;
+    code |= ((uint(U8(ix + uint64_t(pc.rows) * mrow + uint64_t(row) * prow).v[i >> 3]) >> (i & 7u)) & 1u) << 12;
+#endif
+    return code;
+}
+void cb_of(uint code, out float v[8]) {
+    CB C = CB(pc.cb);
+    const vec4 c0 = vec4(C.v[code * 2u]), c1 = vec4(C.v[code * 2u + 1u]);
+    v[0] = c0.x; v[1] = c0.y; v[2] = c0.z; v[3] = c0.w; v[4] = c1.x; v[5] = c1.y; v[6] = c1.z; v[7] = c1.w;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x, tile = gl_WorkGroupID.y;
+    U32 EX = U32(pc.ex + uint64_t(tile) * 16ul);
+    const uint cnt = EX.v[3];
+    const uint64_t slot = uint64_t(EX.v[0]) | (uint64_t(EX.v[1]) << 32);
+    const uint pbase = EX.v[2];
+    const uint r0 = gl_WorkGroupID.x * 64u;
+    const uint tr = tid >> 4, tc = tid & 15u;
+    const uint lr = tid >> 2, ii = tid & 3u, kq = ii * 8u;
+    const uint row = r0 + lr;
+    const uint pl = lr;   // this thread's loader pair (local index within tile)
+    U32 PR = U32(pc.pairs);
+    uint xrow = 0u;
+    bool xok = pl < cnt;
+#if MODE_GATEUP
+    if (xok) xrow = PR.v[(pbase + pl) * 2u];   // token
+#else
+    xrow = pbase + pl;                           // grouped h row
+#endif
+    float aa[4][4];
+#if MODE_GATEUP
+    float ab[4][4];
+#endif
+    for (uint i = 0u; i < 4u; ++i) for (uint j = 0u; j < 4u; ++j) { aa[i][j] = 0.0;
+#if MODE_GATEUP
+        ab[i][j] = 0.0;
+#endif
+    }
+    const bool rok = row < pc.rows;
+    // software pipeline: codes two steps ahead, codebook values + activations one step ahead
+    float va[8], vb[8], xv[8];
+    for (uint q = 0u; q < 8u; ++q) { va[q] = 0.0; vb[q] = 0.0; xv[q] = 0.0; }
+    uint ca = 0u, cb2 = 0u;
+    if (rok) {
+        cb_of(code_of(slot + pc.off_a, row, ii), va);
+#if MODE_GATEUP
+        cb_of(code_of(slot + pc.off_b, row, ii), vb);
+#endif
+        if (32u < pc.cols) {
+            ca = code_of(slot + pc.off_a, row, 4u + ii);
+#if MODE_GATEUP
+            cb2 = code_of(slot + pc.off_b, row, 4u + ii);
+#endif
+        }
+    }
+    if (xok) {
+#if MODE_GATEUP
+        F32 Xr = F32(pc.x + (uint64_t(xrow) * pc.cols + kq) * 4ul);
+        for (uint q = 0u; q < 8u; ++q) xv[q] = Xr.v[q];
+#else
+        U16 Xr = U16(pc.x + (uint64_t(xrow) * pc.cols + kq) * 2ul);
+        for (uint q = 0u; q < 8u; ++q) xv[q] = bf16_to_f32(uint(Xr.v[q]));
+#endif
+    }
+    for (uint k0 = 0u; k0 < pc.cols; k0 += 32u) {
+        barrier();
+        for (uint q = 0u; q < 8u; ++q) {
+            wa[(kq + q) * TS + lr] = va[q];
+#if MODE_GATEUP
+            wb[(kq + q) * TS + lr] = vb[q];
+#endif
+            xt[(kq + q) * TS + lr] = xv[q];
+        }
+        barrier();
+        const uint k1 = k0 + 32u;
+        if (k1 < pc.cols) {   // next step's loads fly during this step's math
+            if (rok) {
+                cb_of(ca, va);
+#if MODE_GATEUP
+                cb_of(cb2, vb);
+#endif
+                if (k1 + 32u < pc.cols) {
+                    ca = code_of(slot + pc.off_a, row, ((k1 + 32u) >> 3) + ii);
+#if MODE_GATEUP
+                    cb2 = code_of(slot + pc.off_b, row, ((k1 + 32u) >> 3) + ii);
+#endif
+                }
+            }
+            if (xok) {
+#if MODE_GATEUP
+                F32 Xr = F32(pc.x + (uint64_t(xrow) * pc.cols + k1 + kq) * 4ul);
+                for (uint q = 0u; q < 8u; ++q) xv[q] = Xr.v[q];
+#else
+                U16 Xr = U16(pc.x + (uint64_t(xrow) * pc.cols + k1 + kq) * 2ul);
+                for (uint q = 0u; q < 8u; ++q) xv[q] = bf16_to_f32(uint(Xr.v[q]));
+#endif
+            }
+        }
+        for (uint k = 0u; k < 32u; ++k) {
+            const uint xb = k * TS + tr * 4u, wo = k * TS + tc * 4u;
+            float a[4], b[4];
+            for (uint i = 0u; i < 4u; ++i) { a[i] = xt[xb + i]; b[i] = wa[wo + i]; }
+            for (uint i = 0u; i < 4u; ++i) for (uint j = 0u; j < 4u; ++j) aa[i][j] += a[i] * b[j];
+#if MODE_GATEUP
+            for (uint i = 0u; i < 4u; ++i) b[i] = wb[wo + i];
+            for (uint i = 0u; i < 4u; ++i) for (uint j = 0u; j < 4u; ++j) ab[i][j] += a[i] * b[j];
+#endif
+        }
+    }
+    U16 GA = U16(slot + pc.off_a + 32ul);
+#if MODE_GATEUP
+    U16 GB = U16(slot + pc.off_b + 32ul);
+#endif
+    U16 Y = U16(pc.y);
+    for (uint i = 0u; i < 4u; ++i) {
+        const uint p = tr * 4u + i;
+        if (p >= cnt) continue;
+#if !MODE_GATEUP
+        const uint tok = PR.v[(pbase + p) * 2u], kk = PR.v[(pbase + p) * 2u + 1u];
+#endif
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint r = r0 + tc * 4u + j;
+            if (r >= pc.rows) continue;
+#if MODE_GATEUP
+            float g = bf16r(aa[i][j] * unpackHalf2x16(uint(GA.v[r])).x);
+            float u = bf16r(ab[i][j] * unpackHalf2x16(uint(GB.v[r])).x);
+            if (pc.clamp_lim > 0.0) { g = min(g, pc.clamp_lim); u = clamp(u, -pc.clamp_lim, pc.clamp_lim); }
+            const float h = bf16r((g / (1.0 + exp(-g))) * u);
+            Y.v[(pbase + p) * pc.rows + r] = uint16_t(floatBitsToUint(h) >> 16);
+#else
+            const float dv = bf16r(aa[i][j] * unpackHalf2x16(uint(GA.v[r])).x);
+            Y.v[(tok * pc.K + kk) * pc.rows + r] = uint16_t(floatBitsToUint(dv) >> 16);
+#endif
+        }
+    }
+}

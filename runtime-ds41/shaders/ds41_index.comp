@@ -1,0 +1,210 @@
+#version 460
+// ds41_index.comp -- DS4.1 compressor pooling + lightning indexer (reference ds41_attn.cuh / ds41_indexer.cuh).
+// mode 0 POOL  grid(1): ratio-2 compressor step for T rows in order. Row i lands in pending slot (pos0+i)%ratio;
+//                       a full group pools with a per-dim softmax over the gate scores -> bf16 (pooled[j], j = new groups).
+// mode 1 SCORE grid(ceil(n/256), T): score[t][c] = bf16(sum_h bf16(relu(bf16(q_h . k_g)) * w_h)) for live items, else -inf.
+//                       No list: n = ng, g = c. With a C2 candidate list (e != 0): n = ns = min(kcap*bs, ng) and the
+//                       compact item c maps to g = list[1 + c/bs]*bs + c%bs (off-list items are dead). live = g < ng
+//                       && g < vis(t), vis(t) = (pos0 + t + 1) / ratio. k_g = IDXK row (FP4 + e8m0 per 32, 72 B).
+// mode 2 TOPK  grid(1, T): idx[t][0..kk) = the kk = min(cap, #valid) best items (key 0 = -inf never taken; ties ->
+//                       lower item), ascending, mapped back through the list; idx[t][kk..cap) = -1. Radix select +
+//                       ordered compaction (reference v41_topk_kernel: set, order and tie rule identical).
+// mode 3 CAND  grid(1, T): C2 candidate blocks of the source layer's full row (reference v41_candidate_kernel): block
+//                       score = in-block max, the block holding the newest visible position pinned +inf; keep
+//                       kk = min(kcap, nb) blocks (every valid one when kk >= nb); list[t] = {count, ascending blocks}.
+// Every thread owns one contiguous item range in all passes of modes 2/3, so no pass reads another thread's
+// global writes inside the dispatch.
+#extension GL_GOOGLE_include_directive : require
+#include "ds41_common.glsl"
+layout(local_size_x = 256) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t a, b, c, d, e;
+    uint mode, T, pos0, ratio;
+    uint ng, cap, dim, kcap;   // dim = candidate block size (modes 1-3), kcap = candidate cap (list row = 1 + kcap)
+} pc;
+
+shared float sq[32 * 128];
+shared float sw[32];
+shared uint hist[256];
+shared uint cnt_gt[256], cnt_eq[256];
+shared uint s_prefix, s_need, s_kk, s_tgt;
+
+// order-preserving key, -inf / NaN -> 0 (never selected), as v41_topk_key
+uint fkey(float f) {
+    if (!(f > uintBitsToFloat(0xFF800000u))) return 0u;
+    const uint u = floatBitsToUint(f);
+    return (u & 0x80000000u) != 0u ? ~u : (u | 0x80000000u);
+}
+
+// Radix select of the s_need-th largest nonzero key over [lo, hi) per thread, 8 bits per round, MSB first.
+// Bucket rule as the reference: the highest bucket b >= 1 whose running count reaches the need, else bucket 0
+// (bucket 0 is never subtracted). Leaves the threshold in s_prefix and the number of == threshold keys to take in s_need.
+#define RADIX_SELECT(KEYEXPR)                                                                         \
+    for (int pass = 3; pass >= 0; --pass) {                                                           \
+        hist[tid] = 0u;                                                                               \
+        barrier();                                                                                    \
+        const uint shift = uint(pass) * 8u;                                                           \
+        const uint pre = s_prefix;                                                                    \
+        for (uint i = lo; i < hi; ++i) {                                                              \
+            const uint key = KEYEXPR;                                                                 \
+            if (key == 0u) continue;                                                                  \
+            if (pass < 3 && (key >> (shift + 8u)) != (pre >> (shift + 8u))) continue;                 \
+            atomicAdd(hist[(key >> shift) & 0xFFu], 1u);                                              \
+        }                                                                                             \
+        barrier();                                                                                    \
+        if (tid == 0u) {                                                                              \
+            uint need = s_need, bin = 0u;                                                             \
+            for (int bb = 255; bb >= 1; --bb) {                                                       \
+                const uint hcount = hist[uint(bb)];                                                   \
+                if (hcount >= need) { bin = uint(bb); break; }                                        \
+                need -= hcount;                                                                       \
+            }                                                                                         \
+            s_prefix = pre | (bin << shift);                                                          \
+            s_need = need;                                                                            \
+        }                                                                                             \
+        barrier();                                                                                    \
+    }
+
+// exclusive prefix sums of cnt_gt / cnt_eq; s_tgt = total gt, s_kk = total gt + eq
+void prefix_sums() {
+    barrier();
+    if (gl_LocalInvocationID.x == 0u) {
+        uint sg = 0u, se = 0u;
+        for (uint i = 0u; i < 256u; ++i) { const uint a = cnt_gt[i], b2 = cnt_eq[i]; cnt_gt[i] = sg; cnt_eq[i] = se; sg += a; se += b2; }
+        s_tgt = sg;
+        s_kk = sg + se;
+    }
+    barrier();
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    if (pc.mode == 0u) {
+        // a = ckv rows [T][dim], b = csc rows [T][dim], c = pending kv [ratio][dim], d = pending sc [ratio][dim], e = pooled
+        F32 CK = F32(pc.a); F32 CS = F32(pc.b); F32 PK = F32(pc.c); F32 PS = F32(pc.d); F32 PO = F32(pc.e);
+        const uint dim = pc.dim, R = pc.ratio;
+        uint j = 0u;
+        for (uint i = 0u; i < pc.T; ++i) {
+            const uint slot = (pc.pos0 + i) % R;
+            barrier();
+            for (uint d = tid; d < dim; d += 256u) { PK.v[slot * dim + d] = CK.v[i * dim + d]; PS.v[slot * dim + d] = CS.v[i * dim + d]; }
+            if (slot + 1u != R) continue;
+            barrier();
+            for (uint d = tid; d < dim; d += 256u) {
+                float mx = NEG_BIG;
+                for (uint r = 0u; r < R; ++r) mx = max(mx, PS.v[r * dim + d]);
+                float den = 0.0, acc = 0.0;
+                for (uint r = 0u; r < R; ++r) { const float ex = exp(PS.v[r * dim + d] - mx); den += ex; acc += ex * PK.v[r * dim + d]; }
+                PO.v[j * dim + d] = bf16r(acc / den);
+            }
+            j++;
+        }
+        return;
+    }
+    const uint t = gl_WorkGroupID.y;
+    const uint vis = (pc.pos0 + t + 1u) / pc.ratio;
+    const uint bs = max(pc.dim, 1u);
+    const bool has_list = pc.e != 0ul;
+    I32 CL = I32(pc.e + uint64_t(t) * (1u + pc.kcap) * 4ul);
+    const uint n = has_list ? min(pc.kcap * bs, pc.ng) : pc.ng;   // items in this row (the compact row with a list)
+    if (pc.mode == 1u) {
+        // a = q [T][32][128] (fp4-quantised values), b = idxk cache, c = w [T][32], d = score [T][n]
+        F32 Qv = F32(pc.a + uint64_t(t) * 4096ul * 4ul); F32 Wv = F32(pc.c + uint64_t(t) * 32ul * 4ul);
+        for (uint i = tid; i < 4096u; i += 256u) sq[i] = Qv.v[i];
+        if (tid < 32u) sw[tid] = Wv.v[tid];
+        barrier();
+        const uint ci = gl_WorkGroupID.x * 256u + tid;
+        if (ci >= n) return;
+        uint g = ci;
+        if (has_list) { const uint b = ci / bs; g = b < uint(CL.v[0]) ? uint(CL.v[1u + b]) * bs + ci % bs : pc.ng; }
+        F32 SC = F32(pc.d + uint64_t(t) * n * 4ul);
+        if (g >= pc.ng || g >= vis) { SC.v[ci] = uintBitsToFloat(0xFF800000u); return; }
+        U8 K = U8(pc.b + uint64_t(g) * 72ul);
+        float dot[32];
+        for (uint h = 0u; h < 32u; ++h) dot[h] = 0.0;
+        for (uint blk = 0u; blk < 4u; ++blk) {
+            const float s = e8m0_to_f32(uint(K.v[64u + blk]));
+            for (uint b2 = 0u; b2 < 16u; ++b2) {
+                const uint by = uint(K.v[blk * 16u + b2]);
+                const uint dd = blk * 32u + b2 * 2u;
+                const float k0 = bf16r(fp4_nibble_to_f32(by & 0xFu) * s), k1 = bf16r(fp4_nibble_to_f32(by >> 4) * s);
+                for (uint h = 0u; h < 32u; ++h) dot[h] += sq[h * 128u + dd] * k0 + sq[h * 128u + dd + 1u] * k1;
+            }
+        }
+        float acc = 0.0;
+        for (uint h = 0u; h < 32u; ++h) {
+            const float dd = max(bf16r(dot[h]), 0.0);
+            acc += bf16r(dd * sw[h]);
+        }
+        SC.v[ci] = bf16r(acc);
+        return;
+    }
+    if (pc.mode == 2u) {
+        // TOPK: a = score [T][n], b = idx [T][cap], e = candidate list (0 = none)
+        F32 SC = F32(pc.a + uint64_t(t) * n * 4ul);
+        I32 IX = I32(pc.b + uint64_t(t) * pc.cap * 4ul);
+        const uint per = (n + 255u) / 256u, lo = min(n, tid * per), hi = min(n, lo + per);
+        uint nv = 0u;
+        for (uint i = lo; i < hi; ++i) nv += fkey(SC.v[i]) != 0u ? 1u : 0u;
+        cnt_gt[tid] = nv;
+        barrier();
+        if (tid == 0u) { uint s = 0u; for (uint i = 0u; i < 256u; ++i) s += cnt_gt[i]; s_kk = min(pc.cap, s); s_prefix = 0u; s_need = s_kk; }
+        barrier();
+        const uint kk = s_kk;   // kk = min(topk, valid items); 0 = nothing to take
+        if (kk > 0u) { RADIX_SELECT(fkey(SC.v[i])) }
+        const uint thr = s_prefix, need_eq = kk > 0u ? s_need : 0u;
+        uint ngt = 0u, neq = 0u;
+        if (kk > 0u) for (uint i = lo; i < hi; ++i) { const uint key = fkey(SC.v[i]); if (key == 0u) continue; if (key > thr) ngt++; else if (key == thr) neq++; }
+        barrier();
+        cnt_gt[tid] = ngt; cnt_eq[tid] = neq;
+        prefix_sums();
+        uint og = cnt_gt[tid], oe = cnt_eq[tid];
+        if (kk > 0u) for (uint i = lo; i < hi; ++i) {
+            const uint key = fkey(SC.v[i]);
+            if (key == 0u) continue;
+            uint pos = 0xFFFFFFFFu;
+            if (key > thr) { pos = og + min(oe, need_eq); og++; }
+            else if (key == thr) { if (oe < need_eq) pos = og + oe; oe++; }
+            if (pos < pc.cap) IX.v[pos] = has_list ? CL.v[1u + i / bs] * int(bs) + int(i % bs) : int(i);
+        }
+        const uint total = kk > 0u ? min(pc.cap, s_tgt + min(s_kk - s_tgt, need_eq)) : 0u;
+        for (uint w = total + tid; w < pc.cap; w += 256u) IX.v[w] = -1;
+        return;
+    }
+    // mode 3 CAND: a = score [T][ng] (full row), b = list [T][1 + kcap], c = block score scratch [T][cap] (cap = nb cap)
+    F32 SC = F32(pc.a + uint64_t(t) * pc.ng * 4ul);
+    I32 LO = I32(pc.b + uint64_t(t) * (1u + pc.kcap) * 4ul);
+    F32 BK = F32(pc.c + uint64_t(t) * pc.cap * 4ul);
+    const uint nb = (pc.ng + bs - 1u) / bs;
+    const uint per = (nb + 255u) / 256u, lo = min(nb, tid * per), hi = min(nb, lo + per);
+    for (uint b = lo; b < hi; ++b) {
+        float m = uintBitsToFloat(0xFF800000u);
+        for (uint j = b * bs; j < (b + 1u) * bs && j < pc.ng; ++j) m = max(m, SC.v[j]);
+        if (vis > 0u && b == (vis - 1u) / bs) m = uintBitsToFloat(0x7F800000u);   // pin the newest position's block
+        BK.v[b] = m;
+    }
+    const uint kk = min(pc.kcap, nb);
+    const bool all = kk >= nb;
+    if (tid == 0u) { s_prefix = 0u; s_need = kk; }
+    barrier();
+    if (!all) { RADIX_SELECT(fkey(BK.v[i])) }
+    const uint thr = s_prefix, need_eq = all ? 0u : s_need;
+    uint ngt = 0u, neq = 0u;
+    for (uint b = lo; b < hi; ++b) {
+        const uint key = fkey(BK.v[b]);
+        if (key == 0u) continue;
+        if (all || key > thr) ngt++; else if (key == thr) neq++;
+    }
+    barrier();
+    cnt_gt[tid] = ngt; cnt_eq[tid] = neq;
+    prefix_sums();
+    uint og = cnt_gt[tid], oe = cnt_eq[tid];
+    for (uint b = lo; b < hi; ++b) {
+        const uint key = fkey(BK.v[b]);
+        if (key == 0u) continue;
+        if (all || key > thr) { LO.v[1u + og + min(oe, need_eq)] = int(b); og++; }
+        else if (key == thr) { if (oe < need_eq) LO.v[1u + og + oe] = int(b); oe++; }
+    }
+    if (tid == 0u) LO.v[0] = int(s_tgt + min(s_kk - s_tgt, need_eq));
+}

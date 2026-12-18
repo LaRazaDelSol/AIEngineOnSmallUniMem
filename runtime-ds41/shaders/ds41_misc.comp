@@ -1,0 +1,105 @@
+#version 460
+// ds41_misc.comp -- small row ops for the DS4.1 engine.
+// mode 0 RMSNORM grid(rows):     y[r][d] = bf16(w[d] * (x[r][d] * rsqrt(mean(x[r]^2) + eps)))   (v41 rms_norm)
+// mode 1 SCALE_ROUND grid(n/256): y[i] = bf16(x[i] * scale)                                     (round / scale_round)
+// mode 2 ARGMAX1 grid(256, T):   per-chunk (max, lowest idx) of logits[t][0..n)
+// mode 3 ARGMAX2 grid(1, T):     final argmax over the 256 chunk results
+// mode 4 COPY grid(n/256):       y[i] = x[i]
+// mode 5 ABLIT grid(rows):       y[r] = bf16(y[r] - s0 (q0.y) q0 - s1 (q1.y) q1)   (rank-2 directional ablation)
+// mode 6 RING_GATHER grid(dim/256, rows): b[r][d] = a[(n + r) % pad][d]             (DSpark mainh linearize)
+// mode 7 ADD grid(n/256):        c[i] = a[i] + b[i]                                 (DSpark Markov logits bias)
+// mode 8 BF16_ROW grid(dim/256): b[d] = bf16_to_f32(a[id][d]), id = c ? c[pad] : n  (DSpark Markov embed gather)
+#extension GL_GOOGLE_include_directive : require
+#include "ds41_common.glsl"
+layout(local_size_x = 256) in;
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t a, b, c;
+    uint mode, n, dim, pad;
+    float eps, scale, s0, s1;
+} pc;
+
+shared float rv[2][4];
+shared uint ri[4];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    if (pc.mode == 0u || pc.mode == 5u) {
+        const uint r = gl_WorkGroupID.x, dim = pc.dim;
+        if (pc.mode == 0u) {
+            F32 X = F32(pc.a + uint64_t(r) * dim * 4ul); F32 W = F32(pc.b); F32 Y = F32(pc.c + uint64_t(r) * dim * 4ul);
+            float ss = 0.0;
+            for (uint d = tid; d < dim; d += 256u) { const float v = X.v[d]; ss += v * v; }
+            ss = subgroupAdd(ss);
+            if (gl_SubgroupInvocationID == 0u) rv[0][gl_SubgroupID] = ss;
+            barrier();
+            float tot = 0.0;
+            for (uint i = 0u; i < gl_NumSubgroups; ++i) tot += rv[0][i];
+            const float inv = inversesqrt(tot / float(dim) + pc.eps);
+            for (uint d = tid; d < dim; d += 256u) Y.v[d] = bf16r(W.v[d] * (X.v[d] * inv));
+        } else {
+            F32 Y = F32(pc.a + uint64_t(r) * dim * 4ul); F32 Q = F32(pc.b);   // Q [dim][2]
+            float d0 = 0.0, d1 = 0.0;
+            for (uint d = tid; d < dim; d += 256u) { const float v = Y.v[d]; d0 += Q.v[2u * d] * v; d1 += Q.v[2u * d + 1u] * v; }
+            d0 = subgroupAdd(d0); d1 = subgroupAdd(d1);
+            if (gl_SubgroupInvocationID == 0u) { rv[0][gl_SubgroupID] = d0; rv[1][gl_SubgroupID] = d1; }
+            barrier();
+            float t0 = 0.0, t1 = 0.0;
+            for (uint i = 0u; i < gl_NumSubgroups; ++i) { t0 += rv[0][i]; t1 += rv[1][i]; }
+            const float c0 = pc.s0 * t0, c1 = pc.s1 * t1;
+            for (uint d = tid; d < dim; d += 256u) Y.v[d] = bf16r(Y.v[d] - c0 * Q.v[2u * d] - c1 * Q.v[2u * d + 1u]);
+        }
+        return;
+    }
+    if (pc.mode == 1u || pc.mode == 4u) {
+        const uint i = gl_WorkGroupID.x * 256u + tid;
+        if (i >= pc.n) return;
+        F32 X = F32(pc.a); F32 Y = F32(pc.b);
+        Y.v[i] = pc.mode == 1u ? bf16r(X.v[i] * pc.scale) : X.v[i];
+        return;
+    }
+    if (pc.mode == 6u) {
+        const uint d = gl_WorkGroupID.x * 256u + tid, r = gl_WorkGroupID.y;
+        if (d >= pc.dim) return;
+        const uint cell = (pc.n + r) % pc.pad;
+        F32 S = F32(pc.a + uint64_t(cell) * pc.dim * 4ul);
+        F32 D = F32(pc.b + uint64_t(r) * pc.dim * 4ul);
+        D.v[d] = S.v[d];
+        return;
+    }
+    if (pc.mode == 7u) {
+        const uint i = gl_WorkGroupID.x * 256u + tid;
+        if (i >= pc.n) return;
+        F32(pc.c).v[i] = F32(pc.a).v[i] + F32(pc.b).v[i];
+        return;
+    }
+    if (pc.mode == 8u) {
+        const uint d = gl_WorkGroupID.x * 256u + tid;
+        if (d >= pc.dim) return;
+        const uint id = (pc.c != 0ul) ? U32(pc.c).v[pc.pad] : pc.n;
+        U16 S = U16(pc.a + uint64_t(id) * pc.dim * 2ul);
+        F32(pc.b).v[d] = bf16_to_f32(uint(S.v[d]));
+        return;
+    }
+    // ARGMAX: mode 2 reads logits [T][n]; mode 3 reads the 256 partials per token.
+    const uint t = gl_WorkGroupID.y;
+    float bv = NEG_BIG; uint bi = 0xFFFFFFFFu;
+    if (pc.mode == 2u) {
+        F32 L = F32(pc.a + uint64_t(t) * pc.n * 4ul);
+        const uint chunk = (pc.n + 255u) / 256u, lo = gl_WorkGroupID.x * chunk, hi = min(pc.n, lo + chunk);
+        for (uint i = lo + tid; i < hi; i += 256u) { const float v = L.v[i]; if (v > bv) { bv = v; bi = i; } }
+    } else {
+        F32 V = F32(pc.a + uint64_t(t) * 256ul * 4ul); U32 I = U32(pc.b + uint64_t(t) * 256ul * 4ul);
+        bv = V.v[tid]; bi = I.v[tid];
+    }
+    const float wm = subgroupMax(bv);
+    const uint wi = subgroupMin(bv == wm ? bi : 0xFFFFFFFFu);
+    if (gl_SubgroupInvocationID == 0u) { rv[0][gl_SubgroupID] = wm; ri[gl_SubgroupID] = wi; }
+    barrier();
+    if (tid == 0u) {
+        float gm = rv[0][0]; uint gi = ri[0];
+        for (uint s = 1u; s < gl_NumSubgroups; ++s) if (rv[0][s] > gm || (rv[0][s] == gm && ri[s] < gi)) { gm = rv[0][s]; gi = ri[s]; }
+        if (pc.mode == 2u) { F32(pc.b + uint64_t(t) * 1024ul).v[gl_WorkGroupID.x] = gm; U32(pc.c + uint64_t(t) * 1024ul).v[gl_WorkGroupID.x] = gi; }
+        else U32(pc.c).v[t] = gi;
+    }
+}

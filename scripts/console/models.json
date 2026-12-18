@@ -1,0 +1,217 @@
+{
+  "schema_version": 1,
+  "default_target": "qwen4-resident",
+  "models": [
+    {
+      "id": "qwen4-resident-k4",
+      "family": "qwen4",
+      "tier": "fast",
+      "label": "Qwen4 Resident K4",
+      "badge": "Fastest · 92 tok/s",
+      "desc": "2.65 bpw · K4 trunk · Q4 KV · 1M ctx · Vision + 4-Agent Batch",
+      "switch_timeout_s": 35,
+      "disk_gib": 72,
+      "hide_when_missing": false,
+      "capabilities": {
+        "ctx": "1M",
+        "vision": true,
+        "video": true,
+        "ablit": true,
+        "mtp": true,
+        "effort": true
+      },
+      "ablit_info": {
+        "source": "OpenUncensored rank-2 abliteration",
+        "layers": 26
+      },
+      "requires": [
+        "ps5lm/qwen4/qwen4_265k4.pack",
+        "ps5lm/qwen4/qwen4_265k4_trunk.safetensors"
+      ],
+      "detect": {
+        "pack_exact": "qwen4_265k4"
+      }
+    },
+    {
+      "id": "qwen4-resident",
+      "family": "qwen4",
+      "tier": "fast",
+      "label": "Qwen4 Resident K6",
+      "badge": "Balanced · 89 tok/s",
+      "desc": "2.65 bpw · K6 trunk · Q4 KV · 1M ctx · Vision + 4-Agent Batch",
+      "switch_timeout_s": 35,
+      "disk_gib": 72,
+      "hide_when_missing": false,
+      "capabilities": {
+        "ctx": "1M",
+        "vision": true,
+        "video": true,
+        "ablit": true,
+        "mtp": true,
+        "effort": true
+      },
+      "ablit_info": {
+        "source": "OpenUncensored rank-2 abliteration",
+        "layers": 26
+      },
+      "requires": [
+        "ps5lm/qwen4/qwen4_265.pack",
+        "ps5lm/qwen4/qwen4_265_trunk.safetensors"
+      ],
+      "detect": {
+        "pack_exact": "qwen4_265"
+      }
+    },
+    {
+      "id": "qwen4-hybrid-k4",
+      "family": "qwen4",
+      "tier": "fast",
+      "label": "Qwen4 Hybrid K4",
+      "badge": "3.17 bpw · 71 tok/s",
+      "desc": "3.17 bpw · K4 trunk · L1+L2 Pool (320 MiB lowmem) · Higher Quality",
+      "switch_timeout_s": 35,
+      "disk_gib": 72,
+      "hide_when_missing": true,
+      "capabilities": {
+        "ctx": "1M",
+        "vision": true,
+        "video": true,
+        "ablit": true,
+        "mtp": true,
+        "effort": true
+      },
+      "ablit_info": {
+        "source": "OpenUncensored rank-2 abliteration",
+        "layers": 26
+      },
+      "requires": [
+        "ps5lm/qwen4/qwen4_317k4.pack",
+        "ps5lm/qwen4/qwen4_317k4_trunk.safetensors"
+      ],
+      "detect": {
+        "pack_exact": "qwen4_317k4"
+      }
+    },
+    {
+      "id": "qwen4-hybrid",
+      "family": "qwen4",
+      "tier": "fast",
+      "label": "Qwen4 Hybrid K7",
+      "badge": "3.17 bpw · Max Quality",
+      "desc": "3.17 bpw · K7 trunk · L1+L2 Pool · Max Precision",
+      "switch_timeout_s": 35,
+      "disk_gib": 72,
+      "hide_when_missing": true,
+      "capabilities": {
+        "ctx": "1M",
+        "vision": true,
+        "video": true,
+        "ablit": true,
+        "mtp": true,
+        "effort": true
+      },
+      "ablit_info": {
+        "source": "OpenUncensored rank-2 abliteration",
+        "layers": 26
+      },
+      "requires": [
+        "ps5lm/qwen4/qwen4_317.pack",
+        "ps5lm/qwen4/qwen4_317_trunk.safetensors"
+      ],
+      "detect": {
+        "pack_exact": "qwen4_317"
+      }
+    },
+    {
+      "id": "glm",
+      "family": "glm",
+      "tier": "balanced",
+      "label": "GLM-5.3-Flash",
+      "badge": "321B · 20 tok/s",
+      "desc": "321B MoE (18B active) · EXL3 NVMe Streaming · 1M ctx",
+      "switch_timeout_s": 40,
+      "disk_gib": 113,
+      "hide_when_missing": false,
+      "capabilities": {
+        "ctx": "1M",
+        "vision": true,
+        "video": false,
+        "ablit": false,
+        "mtp": false,
+        "effort": true
+      },
+      "requires": [
+        "ps5lm/build-glm/glm_flash_decode"
+      ],
+      "requires_any": [
+        "ps5lm/glm/glm2rl2.pack",
+        "ps5lm/glm/glm205.pack"
+      ],
+      "detect": {
+        "pack_prefix": "glm",
+        "model_contains": "glm"
+      }
+    },
+    {
+      "id": "ds41",
+      "family": "deepseek",
+      "tier": "frontier",
+      "label": "DeepSeek-V4.1-Flash",
+      "badge": "763B · Frontier (AA 41)",
+      "desc": "763B MoE (16B active) · hVQ 1.6 bpw + MXFP4 Engram · DSpark MTP · 1M ctx",
+      "switch_timeout_s": 60,
+      "disk_gib": 204,
+      "hide_when_missing": false,
+      "capabilities": {
+        "ctx": "1M",
+        "vision": false,
+        "video": false,
+        "ablit": true,
+        "mtp": true,
+        "effort": true
+      },
+      "ablit_info": {
+        "source": "mrfakename rank-2 abliteration (40L)",
+        "layers": 40
+      },
+      "requires": [
+        "ps5lm/ds41/ds41_hvq16.pack",
+        "ps5lm/ds41/ds41_trunk_k4.safetensors",
+        "ps5lm/ds41/ds41_engram_mxfp4.bin",
+        "ps5lm/build-ds41/ds41_flash_decode"
+      ],
+      "detect": {
+        "pack_prefix": "ds41",
+        "model_contains": "deepseek"
+      }
+    },
+    {
+      "id": "qwen-flash-next",
+      "family": "qfn",
+      "tier": "legacy",
+      "label": "Qwen3.8-Flash-Next",
+      "badge": "125B · 3.18 bpw · 55 tok/s",
+      "desc": "125B MoE (6B active) · EXL3 3.18 bpw · 262k Q4 KV · NVMe Streaming",
+      "switch_timeout_s": 40,
+      "disk_gib": 153,
+      "hide_when_missing": false,
+      "capabilities": {
+        "ctx": "256K",
+        "vision": false,
+        "video": false,
+        "ablit": false,
+        "mtp": true,
+        "effort": true
+      },
+      "requires": [
+        "ps5lm/model/experts_exl3.pack",
+        "ps5lm/model/ngram_bf16.bin",
+        "ps5lm/build14/flash_decode"
+      ],
+      "detect": {
+        "pack_prefix": "experts_exl3",
+        "model_contains": "flash-next"
+      }
+    }
+  ]
+}

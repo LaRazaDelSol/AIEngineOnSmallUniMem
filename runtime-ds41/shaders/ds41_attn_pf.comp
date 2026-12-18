@@ -1,0 +1,137 @@
+#version 460
+// ds41_attn_pf.comp -- wide-prefill sparse attention: one 1024-thread workgroup per token, all 64 heads.
+// MLA has one shared KV head: each 8-key tile (8 x 512) is read / FP4-decoded once into LDS for the 64 heads.
+// Latency: tiles are double-buffered (tile i+1's global loads are in flight while tile i computes, one barrier per
+// tile) and the token's top-k index list is staged in LDS first (no dependent index -> row load per tile).
+// Each wave owns 4 heads x 512 dims (lane = 8 dims). The 32 (head, key) partial dots of a tile are reduced by ONE
+// butterfly (31 shuffles) leaving lane L with (head L>>4, key (L>>1)&7); softmax runs one exp per lane and the
+// bf16 probabilities go through a per-wave LDS row to the PV update. Same math and roundings as ds41_attn.comp
+// (summation order differs). Same push constants as ds41_attn.comp; grid (1, T).
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#include "ds41_common.glsl"
+layout(local_size_x = 1024) in;
+layout(push_constant, scalar) uniform PC {
+    uint64_t q, win, ckv, idx, sink, o;
+    uint pos0, window, ng, topk;
+    uint n_head, win_lo, pad1, pad2;
+    float scale;
+} pc;
+shared float ks[2][8][512];
+shared uint kok[2][8];
+shared int sidx[512];
+shared float pw[16][32];
+
+uint g_lo, g_nwin, g_pos0;
+
+// loader: thread owns key lj = tid >> 7 of the tile, dims ld .. ld+3
+void fetch(uint base, uint nkeys, uint tid, out vec4 v, out bool ok) {
+    const uint lj = tid >> 7, ld = (tid & 127u) * 4u;
+    v = vec4(0.0);
+    ok = false;
+    const uint kk = base + lj;
+    if (kk >= nkeys) return;
+    if (kk < g_nwin) {
+        const uint a = g_lo + kk;
+        const uint row = (a >= g_pos0) ? pc.window + (a - g_pos0) : (a % pc.window);
+        F32 K = F32(pc.win + uint64_t(row) * 2048ul);
+        v = vec4(K.v[ld], K.v[ld + 1u], K.v[ld + 2u], K.v[ld + 3u]);
+        ok = true;
+    } else {
+        const int g = sidx[kk - g_nwin];
+        if (g >= 0 && uint(g) < pc.ng) {
+            U8 R = U8(pc.ckv + uint64_t(g) * 288ul);
+            const float sc = e4m3_to_f32(uint(R.v[256u + (ld >> 4)]));
+            const uint b0 = uint(R.v[ld >> 1]), b1 = uint(R.v[(ld >> 1) + 1u]);
+            v = vec4(bf16r(fp4_nibble_to_f32(b0 & 0xFu) * sc), bf16r(fp4_nibble_to_f32(b0 >> 4) * sc),
+                     bf16r(fp4_nibble_to_f32(b1 & 0xFu) * sc), bf16r(fp4_nibble_to_f32(b1 >> 4) * sc));
+            ok = true;
+        }
+    }
+}
+void put(uint b, uint tid, vec4 v, bool ok) {
+    const uint lj = tid >> 7, ld = (tid & 127u) * 4u;
+    ks[b][lj][ld] = v.x; ks[b][lj][ld + 1u] = v.y; ks[b][lj][ld + 2u] = v.z; ks[b][lj][ld + 3u] = v.w;
+    if ((tid & 127u) == 0u) kok[b][lj] = ok ? 1u : 0u;
+}
+
+void main() {
+    const uint t = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x, lane = gl_SubgroupInvocationID, wv = gl_SubgroupID;
+    const uint HD = 512u, d0 = lane * 8u, h0 = wv * 4u;
+    float qa[4][8], acc[4][8], mx[4], sum[4];
+    for (uint hh = 0u; hh < 4u; ++hh) {
+        F32 Q = F32(pc.q + (uint64_t(t) * pc.n_head + h0 + hh) * HD * 4ul);
+        for (uint e = 0u; e < 8u; ++e) { qa[hh][e] = Q.v[d0 + e]; acc[hh][e] = 0.0; }
+        mx[hh] = NEG_BIG; sum[hh] = 0.0;
+    }
+    const uint p = pc.pos0 + t;
+    g_pos0 = pc.pos0;
+    g_lo = max((p + 1u > pc.window) ? p + 1u - pc.window : 0u, pc.win_lo);
+    g_nwin = p - g_lo + 1u;
+    const uint ntop = (pc.ckv != 0ul) ? min(pc.topk, 512u) : 0u;
+    const uint nkeys = g_nwin + ntop;
+    I32 IDX = I32(pc.idx + uint64_t(t) * pc.topk * 4ul);
+    for (uint i = tid; i < ntop; i += 1024u) sidx[i] = IDX.v[i];
+    barrier();
+    vec4 nv; bool nok;
+    fetch(0u, nkeys, tid, nv, nok);
+    put(0u, tid, nv, nok);
+    barrier();
+    const uint myh = lane >> 4, myj = (lane >> 1) & 7u;
+    uint b = 0u;
+    for (uint base = 0u; base < nkeys; base += 8u) {
+        const uint nt = min(8u, nkeys - base);
+        const bool more = base + 8u < nkeys;
+        if (more) fetch(base + 8u, nkeys, tid, nv, nok);   // in flight during this tile's math
+        // ---- scores: 32 lane partials (index hh*8 + j), one butterfly ----
+        float v[32];
+        for (uint j = 0u; j < 8u; ++j) {
+            float kj[8];
+            for (uint e = 0u; e < 8u; ++e) kj[e] = ks[b][j][d0 + e];
+            for (uint hh = 0u; hh < 4u; ++hh) {
+                float dd = 0.0;
+                for (uint e = 0u; e < 8u; ++e) dd += qa[hh][e] * kj[e];
+                v[hh * 8u + j] = dd;
+            }
+        }
+#define BFLY(M, C) for (uint i = 0u; i < C; ++i) { const bool up = (lane & M) != 0u; \
+        const float snd = up ? v[i] : v[i + C]; const float kp = up ? v[i + C] : v[i]; v[i] = kp + subgroupShuffleXor(snd, M); }
+        BFLY(32u, 16u) BFLY(16u, 8u) BFLY(8u, 4u) BFLY(4u, 2u) BFLY(2u, 1u)
+        const float dot = v[0] + subgroupShuffleXor(v[0], 1u);
+        const float s = (myj < nt && kok[b][myj] != 0u) ? dot * pc.scale : NEG_BIG;
+        const float tmc = subgroupClusteredMax(s, 16u);
+        float nmh[4], rs[4];
+        for (uint hh = 0u; hh < 4u; ++hh) {
+            nmh[hh] = max(mx[hh], subgroupShuffle(tmc, hh * 16u));
+            rs[hh] = exp(mx[hh] - nmh[hh]);
+        }
+        const float mine = myh == 0u ? nmh[0] : myh == 1u ? nmh[1] : myh == 2u ? nmh[2] : nmh[3];
+        const float pv = exp(s - mine);
+        const float psum = subgroupClusteredAdd((lane & 1u) == 0u ? pv : 0.0, 16u);
+        pw[wv][lane >> 1] = bf16r(pv);
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        for (uint hh = 0u; hh < 4u; ++hh) {
+            sum[hh] = sum[hh] * rs[hh] + subgroupShuffle(psum, hh * 16u);
+            for (uint e = 0u; e < 8u; ++e) acc[hh][e] *= rs[hh];
+            mx[hh] = nmh[hh];
+        }
+        for (uint j = 0u; j < nt; ++j) {
+            float kj[8];
+            for (uint e = 0u; e < 8u; ++e) kj[e] = ks[b][j][d0 + e];
+            for (uint hh = 0u; hh < 4u; ++hh) {
+                const float pb = pw[wv][hh * 8u + j];
+                for (uint e = 0u; e < 8u; ++e) acc[hh][e] += pb * kj[e];
+            }
+        }
+        if (more) put(b ^ 1u, tid, nv, nok);
+        barrier();
+        b ^= 1u;
+    }
+    for (uint hh = 0u; hh < 4u; ++hh) {
+        const float den = sum[hh] + exp(F32(pc.sink).v[h0 + hh] - mx[hh]);
+        F32 O = F32(pc.o + (uint64_t(t) * pc.n_head + h0 + hh) * HD * 4ul);
+        for (uint e = 0u; e < 8u; ++e) O.v[d0 + e] = bf16r(acc[hh][e] / den);
+    }
+}

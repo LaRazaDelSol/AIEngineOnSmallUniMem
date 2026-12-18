@@ -1,0 +1,80 @@
+#version 460
+// ds41_hvq_mv.comp -- routed-expert GEMV over hVQ DQV3 payloads (reference ds41_vq_decode.cuh semantics).
+// One dispatch serves every (token, expert) pair of a layer: gl_WorkGroupID.y = pair, 4 rows per workgroup.
+// DQV3 payload: 32 B header | f16 row gains [rows] | 12-bit index stream (row-major, rows * ceil(cols/8*12/8) B)
+//               | EXT_BIT: 13th-bit plane (rows * ceil(cols/64) B). value[r][c] = cb[idx][c%8] * gain[r].
+// Codebook: the layer's E4M3 codebook pre-expanded to f16 [nc][8] by pack_ds41.py (exact).
+//   MODE_GATEUP=1: h[pair][r] = bf16(silu(min(g,L)) * clamp(u,-L,L)), g = bf16(w1 . x), u = bf16(w3 . x)
+//   MODE_GATEUP=0: part[tok*K + k][r] = bf16(w2 . h[pair])
+#extension GL_GOOGLE_include_directive : require
+#include "ds41_common.glsl"
+#ifndef MODE_GATEUP
+#define MODE_GATEUP 1
+#endif
+#ifndef EXT_BIT
+#define EXT_BIT 0
+#endif
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer CB { f16vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer XV { vec4 v[]; };
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t cb;      // f16 [nc][8]
+    uint64_t pairs;   // u32 [n_pairs][4] = {slot addr lo, slot addr hi, tok, k}
+    uint64_t x;       // gate/up: xn [T][cols]; down: h [n_pairs][cols]
+    uint64_t y;       // gate/up: h [n_pairs][rows]; down: part [T*K][rows]
+    uint rows, cols, n_pairs, off_a;
+    uint off_b, K, pad0, pad1;
+    float clamp_lim;
+} pc;
+
+float row_dot(uint64_t pay, uint row, uint64_t xaddr) {
+    const uint nidx = pc.cols >> 3;
+    const uint mrow = (nidx * 12u + 7u) >> 3;
+    const uint64_t gr = pay + 32ul;
+    const uint64_t ix = gr + uint64_t(pc.rows) * 2ul;
+    U8 IX = U8(ix + uint64_t(row) * mrow);
+#if EXT_BIT
+    const uint prow = (nidx + 7u) >> 3;
+    U8 EX = U8(ix + uint64_t(pc.rows) * mrow + uint64_t(row) * prow);
+#endif
+    CB C = CB(pc.cb);
+    XV X = XV(xaddr);
+    float acc = 0.0;
+    for (uint i = gl_SubgroupInvocationID; i < nidx; i += 64u) {
+        const uint bp = (i * 12u) >> 3;
+        const uint w = uint(IX.v[bp]) | (uint(IX.v[bp + 1u]) << 8);
+        uint code = ((i & 1u) == 0u) ? (w & 0xFFFu) : (w >> 4);
+#if EXT_BIT
+        code |= ((uint(EX.v[i >> 3]) >> (i & 7u)) & 1u) << 12;
+#endif
+        const vec4 c0 = vec4(C.v[code * 2u]), c1 = vec4(C.v[code * 2u + 1u]);
+        acc += dot(c0, X.v[2u * i]) + dot(c1, X.v[2u * i + 1u]);
+    }
+    acc = subgroupAdd(acc);
+    return acc * unpackHalf2x16(uint(U16(gr).v[row])).x;   // f16 row gain
+}
+
+void main() {
+    const uint p = gl_WorkGroupID.y;
+    const uint row = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    if (p >= pc.n_pairs || row >= pc.rows) return;
+    U32 P = U32(pc.pairs + uint64_t(p) * 16ul);
+    const uint64_t slot = uint64_t(P.v[0]) | (uint64_t(P.v[1]) << 32);
+    const uint tok = P.v[2], k = P.v[3];
+#if MODE_GATEUP
+    const uint64_t xa = pc.x + uint64_t(tok) * pc.cols * 4ul;
+    const float g = bf16r(row_dot(slot + pc.off_a, row, xa));
+    const float u = bf16r(row_dot(slot + pc.off_b, row, xa));
+    if (gl_SubgroupInvocationID == 0u) {
+        float gi = g, ui = u;
+        if (pc.clamp_lim > 0.0) { gi = min(gi, pc.clamp_lim); ui = clamp(ui, -pc.clamp_lim, pc.clamp_lim); }
+        const float sg = gi / (1.0 + exp(-gi));
+        F32(pc.y + uint64_t(p) * pc.rows * 4ul).v[row] = bf16r(sg * ui);
+    }
+#else
+    const float dv = bf16r(row_dot(slot + pc.off_a, row, pc.x + uint64_t(p) * pc.cols * 4ul));
+    if (gl_SubgroupInvocationID == 0u) F32(pc.y + (uint64_t(tok) * pc.K + k) * pc.rows * 4ul).v[row] = dv;
+#endif
+}

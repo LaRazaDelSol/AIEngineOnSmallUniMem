@@ -30,6 +30,8 @@ layout(push_constant) uniform PC {
     uint64_t c_ptr;
     uint slot_bytes;
     uint mode;
+    uint kh_d;
+    uint kh_gu;
 } pc;
 
 const float RSQRT128 = 0.08838834764831845;
@@ -54,6 +56,14 @@ void main() {
     const uint wg = gl_WorkGroupID.x;
     const uint tk = gl_WorkGroupID.y;
     const uint tid = gl_LocalInvocationID.x;
+    const uint kh_d  = (pc.kh_d  != 0u) ? pc.kh_d  : KH;
+    const uint kh_gu = (pc.kh_gu != 0u) ? pc.kh_gu : KH;
+    const uint off_d_suh = 0u;
+    const uint off_d_svh = 1024u;
+    const uint off_g_suh = 5124u + 65536u * kh_d;
+    const uint off_g_svh = off_g_suh + 4096u;
+    const uint off_u_suh = off_g_suh + 5124u + 65536u * kh_gu;
+    const uint off_u_svh = off_u_suh + 4096u;
 
     if (pc.mode == 0u) {
         const uint k = wg >> 4u;
@@ -63,8 +73,8 @@ void main() {
         const uint eid = U32(pc.eid_ptr).v[ek];
         const uint64_t slot = (pc.slot_bytes != 0u) ? (pc.pack_base + uint64_t(eid) * uint64_t(pc.slot_bytes)) : U64(pc.pack_base).v[ek];
         const float x = F32(pc.a_ptr).v[tk * 2048u + idx];
-        const float xg = x * float(H16(slot + Q4_OFF_G_SUH).v[idx]);
-        const float xu = x * float(H16(slot + Q4_OFF_U_SUH).v[idx]);
+        const float xg = x * float(H16(slot + off_g_suh).v[idx]);
+        const float xu = x * float(H16(slot + off_u_suh).v[idx]);
         F32(pc.b_ptr).v[ek * 2048u + idx] = wht128(tid, xg);
         F32(pc.c_ptr).v[ek * 2048u + idx] = wht128(tid, xu);
         return;
@@ -77,10 +87,10 @@ void main() {
         const uint ek = tk * 8u + k;
         const uint eid = U32(pc.eid_ptr).v[ek];
         const uint64_t slot = (pc.slot_bytes != 0u) ? (pc.pack_base + uint64_t(eid) * uint64_t(pc.slot_bytes)) : U64(pc.pack_base).v[ek];
-        const float g = wht128(tid, F32(pc.a_ptr).v[ek * 512u + idx]) * float(H16(slot + Q4_OFF_G_SVH).v[idx]);
-        const float u = wht128(tid, F32(pc.b_ptr).v[ek * 512u + idx]) * float(H16(slot + Q4_OFF_U_SVH).v[idx]);
+        const float g = wht128(tid, F32(pc.a_ptr).v[ek * 512u + idx]) * float(H16(slot + off_g_svh).v[idx]);
+        const float u = wht128(tid, F32(pc.b_ptr).v[ek * 512u + idx]) * float(H16(slot + off_u_svh).v[idx]);
         const float act = (g / (1.0 + exp(-g))) * u;
-        const float xd = act * float(H16(slot + Q4_OFF_D_SUH).v[idx]);
+        const float xd = act * float(H16(slot + off_d_suh).v[idx]);
         F32(pc.c_ptr).v[ek * 512u + idx] = wht128(tid, xd);
         return;
     }
@@ -94,7 +104,7 @@ void main() {
             const uint ek = tk * 8u + k;
             const uint eid = U32(pc.eid_ptr).v[ek];
             const uint64_t slot = (pc.slot_bytes != 0u) ? (pc.pack_base + uint64_t(eid) * uint64_t(pc.slot_bytes)) : U64(pc.pack_base).v[ek];
-            const float d = wht128(tid, F32(pc.a_ptr).v[ek * 2048u + idx]) * float(H16(slot + Q4_OFF_D_SVH).v[idx]);
+            const float d = wht128(tid, F32(pc.a_ptr).v[ek * 2048u + idx]) * float(H16(slot + off_d_svh).v[idx]);
             acc += wts.v[tk * 9u + k] * d;
         }
         F32(pc.c_ptr).v[tk * 2048u + idx] = acc;

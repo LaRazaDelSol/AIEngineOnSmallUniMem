@@ -44,6 +44,8 @@ import os
 import re
 import socket
 import subprocess
+import signal
+import sys
 import threading
 import time
 from collections import deque
@@ -73,6 +75,7 @@ ENGINE = {}                               # parsed from vLLM's /metrics
 EFFORT_MAP = {"none": "off", "max": "xhigh", "maximum": "xhigh", "medium": "high", "minimal": "low", "min": "low"}   # Qwen4 template: off | low | high | xhigh
 LAST_VIEW = [0.0]                         # when a browser last polled; sampling slows down when nobody watches
 ARGS = None
+MODEL_MANAGER = None
 
 
 # ---------------------------------------------------------------- stream parsing
@@ -244,7 +247,7 @@ def check_upstream():
         UPSTREAM.update(ok=status == 200, model=data[0].get("id") if data else None)
         _, h = _get_json("/health")   # ps5lm: READY line of the engine (slots, pool_gib, max_ctx, ...)
         UPSTREAM.update(ctx=int(h["max_ctx"]) if h.get("max_ctx") else None, slots=h.get("slots"), pool_gib=h.get("pool_gib"),
-                        resident_gib=h.get("resident_gib"))
+                        resident_gib=h.get("resident_gib"), mode=h.get("mode"), mtp=h.get("mtp"), pack=h.get("pack"))
     except Exception:
         UPSTREAM["ok"] = False
 
@@ -394,6 +397,392 @@ def load_static():
     STATIC.update(s)
 
 
+# ---------------------------------------------------------------- Qwen4 lifecycle control
+
+class Qwen4ModelManager:
+    """Owns the Qwen4 server lifecycle without ever stopping the dashboard."""
+
+    MODES = {
+        "resident": {"pack": "qwen4_265", "engine_mode": "resident", "label": "Resident · 2.65 bpw"},
+        "hybrid": {"pack": "qwen4_317", "engine_mode": "hybrid", "label": "Hybrid · 3.17 bpw"},
+    }
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.state = "stopped"
+        self.action = None
+        self.error = None
+        self.proc = None
+        self.current_mode = None
+        self.selected_mode = "resident"
+        self.pid_file = ARGS.model_pid_file
+        self.log_dir = ARGS.model_log_dir
+        self.settings_file = ARGS.model_settings_file
+        self._load_settings()
+
+    def _load_settings(self):
+        try:
+            with open(self.settings_file, encoding="utf-8") as f:
+                data = json.load(f)
+            if data.get("selected_mode") in self.MODES:
+                self.selected_mode = data["selected_mode"]
+        except (OSError, ValueError, TypeError):
+            pass
+
+    def _save_settings(self):
+        try:
+            os.makedirs(os.path.dirname(self.settings_file), exist_ok=True)
+            tmp = self.settings_file + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"selected_mode": self.selected_mode}, f)
+            os.replace(tmp, self.settings_file)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _proc_state(pid):
+        try:
+            raw = _read(f"/proc/{pid}/stat") or ""
+            tail = raw[raw.rfind(")") + 2:].split()
+            return tail[0] if tail else None
+        except Exception:
+            return None
+
+    @classmethod
+    def _alive(cls, pid):
+        state = cls._proc_state(pid)
+        return state is not None and state != "Z"
+
+    @staticmethod
+    def _cmdline(pid):
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                return f.read().replace(b"\0", b" ").decode(errors="replace").strip()
+        except OSError:
+            return ""
+
+    def _processes(self):
+        servers, engines, wrappers = [], [], []
+        server_script = os.path.realpath(ARGS.server_script)
+        engine_bin = os.path.realpath(ARGS.engine_bin)
+        try:
+            entries = os.scandir("/proc")
+        except OSError:
+            return servers, engines, wrappers
+        with entries:
+            for ent in entries:
+                if not ent.name.isdigit():
+                    continue
+                pid = int(ent.name)
+                cmd = self._cmdline(pid)
+                if not cmd:
+                    continue
+                # Match the Python script argument, not an option value such as
+                # --server-script (the Dashboard itself also knows this path).
+                argv = cmd.split()
+                script_arg = argv[1] if len(argv) > 1 else ""
+                try:
+                    is_server_script = (os.path.realpath(script_arg) == server_script or
+                                        (os.path.basename(script_arg) == "qwen4_server.py" and
+                                         script_arg == os.path.basename(server_script)))
+                except OSError:
+                    is_server_script = False
+                if is_server_script and os.path.basename(script_arg) == "qwen4_server.py":
+                    if self._alive(pid):
+                        servers.append((pid, cmd))
+                argv = cmd.split()
+                if argv and "--serve" in argv:
+                    first = argv[0]
+                    second = argv[1] if len(argv) > 1 else ""
+                    try:
+                        is_engine = os.path.realpath(first) == engine_bin
+                    except OSError:
+                        is_engine = False
+                    is_sudo_wrapper = (os.path.basename(first) == "sudo" and
+                                       any(os.path.realpath(arg) == engine_bin for arg in argv[1:5]))
+                    if self._alive(pid):
+                        if is_sudo_wrapper:
+                            wrappers.append((pid, cmd))
+                        elif is_engine:
+                            engines.append((pid, cmd))
+        return servers, engines, wrappers
+
+    @staticmethod
+    def _mode_from_cmd(cmd):
+        if "--mode hybrid" in cmd or "--mode=hybrid" in cmd or "qwen4_317" in cmd:
+            return "hybrid"
+        if "--mode resident" in cmd or "--mode=resident" in cmd or "qwen4_265" in cmd:
+            return "resident"
+        return None
+
+    def is_transitioning(self):
+        with self.lock:
+            return self.state in ("starting", "stopping", "switching", "restarting")
+
+    def status(self):
+        servers, engines, wrappers = self._processes()
+        with self.lock:
+            state = self.state
+            action = self.action
+            error = self.error
+            selected = self.selected_mode
+            current = self.current_mode
+        if state not in ("starting", "stopping", "switching", "restarting", "error"):
+            if servers:
+                detected = (UPSTREAM.get("mode") or self._mode_from_cmd(servers[0][1]))
+                current = detected or current
+                state = "running" if UPSTREAM.get("ok") else "starting"
+            else:
+                state = "stopped"
+                current = None
+        return {
+            "state": state,
+            "action": action,
+            "mode": current,
+            "selected_mode": selected,
+            "pack": self.MODES.get(current, {}).get("pack"),
+            "server_pid": servers[0][0] if servers else None,
+            "engine_pid": engines[0][0] if engines else None,
+            "api_ok": bool(UPSTREAM.get("ok") and servers),
+            "active_requests": len(INFLIGHT),
+            "error": error,
+            "log_dir": self.log_dir,
+        }
+
+    def select_mode(self, mode):
+        if not isinstance(mode, str) or mode not in self.MODES:
+            raise ValueError("Mode must be resident or hybrid")
+        with self.lock:
+            if self.state in ("starting", "stopping", "switching", "restarting"):
+                raise RuntimeError("Model lifecycle operation is already running")
+            self.selected_mode = mode
+            self._save_settings()
+        return self.status()
+
+    def request(self, action, mode=None):
+        if action not in ("start", "stop", "restart", "switch"):
+            raise ValueError("Action must be start, stop, restart, or switch")
+        if mode is None:
+            mode = self.selected_mode
+        if not isinstance(mode, str) or mode not in self.MODES:
+            raise ValueError("Mode must be resident or hybrid")
+        with self.lock:
+            if self.state in ("starting", "stopping", "switching", "restarting"):
+                raise RuntimeError("Another model lifecycle operation is already in progress")
+            if action == "start" and self._processes()[0]:
+                raise RuntimeError("Qwen4 is already running; use Switch Mode or Restart")
+            self.error = None
+            self.action = action
+            self.selected_mode = mode
+            self._save_settings()
+            self.state = {"start": "starting", "stop": "stopping", "restart": "restarting", "switch": "switching"}[action]
+        threading.Thread(target=self._run_action, args=(action, mode), daemon=True,
+                         name="qwen4-model-lifecycle").start()
+        return self.status()
+
+    def _cancel_dashboard_requests(self):
+        with LOCK:
+            live_items = list(INFLIGHT.values())
+            for item in live_items:
+                item["cancel_requested"] = True
+            sockets = [item.get("sock") for item in live_items if item.get("sock") is not None]
+        for sock in sockets:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            with LOCK:
+                if not INFLIGHT:
+                    return
+            time.sleep(0.1)
+
+    @staticmethod
+    def _signal_pid(pid, sig):
+        try:
+            os.kill(pid, sig)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            # The flash-decode process may run as root via sudo while the Dashboard runs as steam.
+            sig_name = signal.Signals(sig).name.replace("SIG", "")
+            try:
+                result = subprocess.run(
+                    ["sudo", "-n", "/bin/kill", f"-{sig_name}", str(pid)],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE, text=True, timeout=4,
+                )
+            except Exception as e:
+                raise RuntimeError(f"Could not signal Qwen4 PID {pid} via sudo: {e}")
+            if result.returncode != 0:
+                raise RuntimeError(f"sudo could not signal Qwen4 PID {pid}: {result.stderr.strip()}")
+            return True
+
+    def _wait_for_exit(self, pids, seconds):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if not any(self._alive(pid) for pid in pids):
+                return True
+            time.sleep(0.2)
+        return not any(self._alive(pid) for pid in pids)
+
+    def _stop_model(self):
+        # First cancel proxy streams so qwen4_server's per-request cancellation watcher can send X.
+        self._cancel_dashboard_requests()
+        servers, engines, wrappers = self._processes()
+        for pid, _ in servers:
+            self._signal_pid(pid, signal.SIGTERM)
+
+        server_pids = [pid for pid, _ in servers]
+        engine_pids = [pid for pid, _ in engines]
+        wrapper_pids = [pid for pid, _ in wrappers]
+
+        # Let qwen4_server run Engine.close() and send Q first.
+        self._wait_for_exit(server_pids, 15.0)
+        servers, engines, wrappers = self._processes()
+        if engines:
+            # Legacy engine launches were not isolated into their own process group.
+            # Signal only processes whose command line matches this configured Qwen4 engine.
+            for pid, _ in engines:
+                self._signal_pid(pid, signal.SIGTERM)
+            for pid, _ in wrappers:
+                self._signal_pid(pid, signal.SIGTERM)
+            self._wait_for_exit([pid for pid, _ in engines + wrappers], 6.0)
+
+        servers, engines, wrappers = self._processes()
+        remaining_engines = [pid for pid, _ in engines + wrappers]
+        if remaining_engines:
+            # Last-resort escalation is limited to the exact qwen4_flash_decode command line.
+            for pid in remaining_engines:
+                self._signal_pid(pid, signal.SIGKILL)
+            self._wait_for_exit(remaining_engines, 2.0)
+
+        servers, _, _ = self._processes()
+        remaining_servers = [pid for pid, _ in servers]
+        if remaining_servers:
+            # Only the configured qwen4_server.py processes are eligible for escalation.
+            for pid in remaining_servers:
+                self._signal_pid(pid, signal.SIGKILL)
+            self._wait_for_exit(remaining_servers, 2.0)
+
+        servers, engines, wrappers = self._processes()
+        if servers or engines or wrappers:
+            raise RuntimeError("Some Qwen4 processes remain: " + ", ".join(str(p) for p, _ in servers + engines + wrappers))
+
+        try:
+            with open(self.pid_file, encoding="utf-8") as f:
+                old_pid = int(f.read().strip())
+            if not self._alive(old_pid):
+                os.unlink(self.pid_file)
+        except (OSError, ValueError):
+            pass
+        with LOCK:
+            INFLIGHT.clear()
+        UPSTREAM["ok"] = False
+        UPSTREAM["mode"] = None
+        return True
+
+    def _start_model(self, mode):
+        cfg = self.MODES[mode]
+        servers, engines, wrappers = self._processes()
+        if servers or engines or wrappers:
+            raise RuntimeError("A Qwen4 server or engine process is already running")
+        for path, desc in ((ARGS.server_script, "qwen4_server.py"),
+                           (ARGS.model_dir + "/tokenizer.json", "tokenizer.json"),
+                           (ARGS.pack_dir + "/" + cfg["pack"] + ".pack", cfg["pack"] + ".pack"),
+                           (ARGS.engine_bin, "qwen4_flash_decode")):
+            if not os.path.isfile(path):
+                raise RuntimeError(f"Required {desc} was not found: {path}")
+        if not os.path.isdir(ARGS.shaders_dir):
+            raise RuntimeError(f"Shader directory was not found: {ARGS.shaders_dir}")
+        os.makedirs(self.log_dir, exist_ok=True)
+        log_path = os.path.join(self.log_dir, f"qwen4_server_{mode}.log")
+        engine_args = (
+            f"--mode {cfg['engine_mode']} --mtp --mtp-k {ARGS.mtp_k} --mtp-gate -1 "
+            f"--kv-bits {ARGS.kv_bits} --kv-store {ARGS.kv_store} "
+            f"--kv-store-gb {ARGS.kv_store_gb} --vision {ARGS.vision} --ablit {ARGS.ablit}"
+        )
+        cmd = [
+            sys.executable, ARGS.server_script,
+            "--model", ARGS.model_dir,
+            "--pack-dir", ARGS.pack_dir,
+            "--pack", cfg["pack"],
+            "--max-ctx", str(ARGS.max_ctx),
+            "--bin", ARGS.engine_bin,
+            "--shaders", ARGS.shaders_dir,
+            "--port", str(ARGS.upstream_parsed.port or 8081),
+            "--vk-icd", ARGS.vk_icd,
+            "--engine-args", engine_args,
+        ]
+        with open(log_path, "a", encoding="utf-8", buffering=1) as log:
+            proc = subprocess.Popen(
+                cmd, cwd=os.path.dirname(ARGS.server_script),
+                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                start_new_session=True, close_fds=True,
+            )
+        self.proc = proc
+        with open(self.pid_file + ".tmp", "w", encoding="utf-8") as f:
+            f.write(str(proc.pid) + "\n")
+        os.replace(self.pid_file + ".tmp", self.pid_file)
+
+        deadline = time.monotonic() + ARGS.start_timeout
+        last_error = ""
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                try:
+                    tail = Path(log_path).read_text(errors="replace").splitlines()[-25:]
+                    last_error = "\n".join(tail)
+                except OSError:
+                    pass
+                raise RuntimeError(f"Qwen4 server exited during startup (code {proc.returncode}). {last_error}")
+            try:
+                u = ARGS.upstream_parsed
+                conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=2)
+                conn.request("GET", "/health")
+                response = conn.getresponse()
+                data = json.loads(response.read() or b"{}")
+                conn.close()
+                if response.status == 200:
+                    actual_mode = data.get("mode") or cfg["engine_mode"]
+                    if actual_mode != cfg["engine_mode"]:
+                        raise RuntimeError(f"Engine started in {actual_mode}, expected {cfg['engine_mode']}")
+                    UPSTREAM.update(ok=True, mode=actual_mode, model=data.get("model", "qwen4-35b-a3b-ps5"),
+                                    ctx=data.get("max_ctx"), slots=data.get("slots"),
+                                    pool_gib=data.get("pool_gib"), resident_gib=data.get("resident_gib"))
+                    with self.lock:
+                        self.current_mode = mode
+                    return True
+            except RuntimeError:
+                raise
+            except Exception as e:
+                last_error = str(e)
+            time.sleep(1.0)
+        raise TimeoutError(f"Qwen4 did not become healthy within {ARGS.start_timeout}s. Last check: {last_error}. Log: {log_path}")
+
+    def _run_action(self, action, mode):
+        try:
+            if action in ("stop", "restart", "switch"):
+                self._stop_model()
+            if action in ("start", "restart", "switch"):
+                self._start_model(mode)
+            with self.lock:
+                self.state = "running" if action != "stop" else "stopped"
+                self.current_mode = mode if action != "stop" else None
+                self.error = None
+                self.action = None
+        except Exception as e:
+            with self.lock:
+                self.state = "error"
+                self.error = str(e)
+                self.action = action
+
+
 # ---------------------------------------------------------------- request records
 
 def record(rec):
@@ -446,6 +835,7 @@ def stats():
         "live": live_state(),
         "upstream": dict(UPSTREAM),
         "engine": dict(ENGINE),
+        "model_control": MODEL_MANAGER.status() if MODEL_MANAGER else {"state": "unavailable"},
         "hw": hw,
         "history": hist,
         "static": STATIC,
@@ -501,6 +891,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/stats":
             LAST_VIEW[0] = time.time()
             return self._send(200, json.dumps(stats(), separators=(",", ":")), "application/json")
+        if path == "/api/model/status":
+            return self._send(200, json.dumps(MODEL_MANAGER.status(), separators=(",", ":")), "application/json")
         if path == "/api/requests":
             now = time.perf_counter()
             with LOCK:
@@ -539,6 +931,27 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = self.path.split("?", 1)[0]
+        if path == "/api/model/control":
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length < 1 or length > 4096:
+                    raise ValueError("invalid request size")
+                payload = json.loads(self.rfile.read(length))
+                if not isinstance(payload, dict):
+                    raise ValueError("JSON object required")
+                action = payload.get("action")
+                mode = payload.get("mode")
+                if action == "select":
+                    result = MODEL_MANAGER.select_mode(mode)
+                    return self._send(200, json.dumps({"ok": True, "model": result}), "application/json")
+                result = MODEL_MANAGER.request(action, mode)
+                return self._send(202, json.dumps({"ok": True, "accepted": True, "model": result}), "application/json")
+            except ValueError as e:
+                return self._send(400, json.dumps({"ok": False, "error": str(e)}), "application/json")
+            except RuntimeError as e:
+                return self._send(409, json.dumps({"ok": False, "error": str(e)}), "application/json")
+            except Exception as e:
+                return self._send(500, json.dumps({"ok": False, "error": str(e)}), "application/json")
         if path == "/api/cancel":
             try:
                 length = int(self.headers.get("Content-Length") or 0)
@@ -612,6 +1025,8 @@ class Handler(BaseHTTPRequestHandler):
         headers["Content-Length"] = str(len(body))
         u = ARGS.upstream_parsed
         tracked = self.command == "POST" and self.path.startswith(TRACKED_PATHS)
+        if tracked and MODEL_MANAGER and MODEL_MANAGER.is_transitioning():
+            return self._send(503, json.dumps({"error": "Qwen4 model is starting, stopping, or switching modes."}), "application/json")
         rid = next(IDS)
         t0 = time.perf_counter()
         live = {
@@ -1193,6 +1608,7 @@ main{flex:1;min-height:0;display:flex}.view{flex:1;min-height:0;display:flex;fle
 .ctrl-card{display:flex;flex-direction:column;gap:var(--st-s-3);min-width:0;overflow:hidden}
 .ctrl-head{display:flex;align-items:center;justify-content:space-between;gap:var(--st-s-3);flex-wrap:wrap}
 .ctrl-actions{display:flex;align-items:center;gap:var(--st-s-2)}
+.model-control-row{display:flex;align-items:center;flex-wrap:wrap;gap:10px}.model-control-row label{font-size:var(--st-fs-xs);font-weight:650;color:var(--st-ink-muted)}.model-control-row select{min-width:190px}.model-control-actions{flex-wrap:wrap}.model-control-actions button:disabled,.model-control-row select:disabled{opacity:.5;cursor:not-allowed}#model-control-badge{margin-left:8px}#model-control-badge[data-state="running"]{color:var(--st-accent-text);background:var(--st-accent-tint)}#model-control-badge[data-state="starting"],#model-control-badge[data-state="switching"],#model-control-badge[data-state="restarting"],#model-control-badge[data-state="stopping"]{color:var(--st-warn-text);background:var(--st-warn-tint)}#model-control-badge[data-state="error"]{color:var(--st-danger-text);background:var(--st-danger-tint)}@media(max-width:700px){.model-control-row{align-items:stretch;flex-direction:column}.model-control-row select{width:100%}.model-control-actions button{flex:1 1 42%}}
 .model-grid{display:flex;flex-wrap:nowrap;align-items:flex-start;gap:10px;overflow-x:auto;overflow-y:visible;padding:4px 2px 8px;margin:-4px -2px -4px;scrollbar-width:thin;scrollbar-color:var(--st-line) transparent;-webkit-overflow-scrolling:touch}
 .model-grid::-webkit-scrollbar{height:6px}
 .model-grid::-webkit-scrollbar-thumb{background:var(--st-line);border-radius:999px}
@@ -1359,6 +1775,30 @@ main{flex:1;min-height:0;display:flex}.view{flex:1;min-height:0;display:flex;fle
       </div>
       <div class="state-card__row"><span id="state-label">Connecting&hellip;</span><span class="muted" id="state-detail"></span></div>
       <div class="st-progress" id="state-progress"><div class="st-progress__bar" id="state-bar" style="width:0%"></div></div>
+    </div>
+
+    <div class="st-card ctrl-card" id="model-manager-card">
+      <div class="ctrl-head">
+        <div>
+          <span class="card-title">Qwen4 Model Control</span>
+          <span class="st-badge" id="model-control-badge" data-state="stopped">Stopped</span>
+          <div class="muted small" id="model-control-detail">Choose a mode, then start the inference engine.</div>
+        </div>
+      </div>
+      <div class="model-control-row">
+        <label for="model-mode-select">Inference mode</label>
+        <select id="model-mode-select" class="st-model-sel" aria-label="Qwen4 inference mode">
+          <option value="resident">Resident · 2.65 bpw</option>
+          <option value="hybrid">Hybrid · 3.17 bpw</option>
+        </select>
+        <div class="ctrl-actions model-control-actions">
+          <button type="button" class="st-btn st-btn--primary" id="model-start-btn">Start Model</button>
+          <button type="button" class="st-btn st-btn--secondary" id="model-stop-btn">Stop Model</button>
+          <button type="button" class="st-btn st-btn--secondary" id="model-restart-btn">Restart</button>
+          <button type="button" class="st-btn st-btn--secondary" id="model-apply-btn">Apply Mode</button>
+        </div>
+      </div>
+      <div class="muted small" id="model-control-note">Stopping or switching mode cancels active inference requests. The Dashboard stays online.</div>
     </div>
 
     <div class="st-card ctrl-card" id="ctrl-card" hidden>
@@ -1561,6 +2001,88 @@ function facts(el, rows) {
 }
 document.addEventListener("click", (e) => { const b = e.target.closest("[data-copy]"); if (b) copyText(b.dataset.copy, b); });
 
+// ---------------------------------------------------------------- Qwen4 lifecycle controls
+let modelControlBusy = false;
+let modelModeTouched = false;
+let selectedModelMode = "resident";
+const modelModeSelect = $("model-mode-select");
+if (modelModeSelect) {
+  modelModeSelect.onchange = async () => {
+    selectedModelMode = modelModeSelect.value;
+    modelModeTouched = true;
+    try {
+      const r = await fetch("/api/model/control", {method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({action: "select", mode: selectedModelMode})});
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok || !j.ok) toast("error", "Could not save mode", j.error || `HTTP ${r.status}`);
+    } catch (e) { toast("error", "Could not save mode", e.message || String(e)); }
+  };
+}
+function renderModelControl(m) {
+  if (!m) return;
+  const state = m.state || "stopped";
+  const active = state === "running";
+  const busy = modelControlBusy || ["starting", "stopping", "switching", "restarting"].includes(state);
+  const badge = $("model-control-badge");
+  if (badge) {
+    badge.dataset.state = state;
+    badge.textContent = ({running: "Running", stopped: "Stopped", starting: "Starting", stopping: "Stopping",
+      switching: "Switching", restarting: "Restarting", error: "Error", unavailable: "Unavailable"})[state] || state;
+  }
+  const detail = $("model-control-detail");
+  if (detail) {
+    const mode = m.mode ? (m.mode === "resident" ? "Resident · 2.65 bpw" : "Hybrid · 3.17 bpw") : "No active model";
+    const pid = m.server_pid ? ` · Server PID ${m.server_pid}` : "";
+    const reqs = Number(m.active_requests || 0);
+    detail.textContent = state === "error" ? (m.error || "Model operation failed") :
+      `${mode}${pid}${reqs ? ` · ${reqs} active request(s)` : ""}${m.api_ok ? " · API healthy" : active ? " · API not responding" : ""}`;
+  }
+  const note = $("model-control-note");
+  if (note) note.textContent = m.error ? `Last error: ${m.error}` :
+    "Stopping or switching mode cancels active inference requests. The Dashboard stays online.";
+  if (modelModeSelect && !modelModeTouched && document.activeElement !== modelModeSelect) {
+    const pref = m.selected_mode || m.mode || "resident";
+    modelModeSelect.value = pref;
+    selectedModelMode = pref;
+  }
+  if (modelModeSelect) modelModeSelect.disabled = busy;
+  $("model-start-btn").disabled = busy || active;
+  $("model-stop-btn").disabled = busy || (!active && state !== "starting" && !m.server_pid && !m.engine_pid);
+  $("model-restart-btn").disabled = busy || !active;
+  $("model-apply-btn").disabled = busy || !active || selectedModelMode === m.mode;
+}
+async function runModelControl(action) {
+  if (modelControlBusy) return;
+  const mode = modelModeSelect ? modelModeSelect.value : selectedModelMode;
+  const live = (window.__stats || {}).live || {};
+  const activeCount = Number(((window.__stats || {}).model_control || {}).active_requests || 0);
+  if (["stop", "restart", "switch"].includes(action) && (activeCount || live.state === "reading" || live.state === "generating" || (live.queued || 0) > 0)) {
+    const msg = action === "stop" ? "Stop Qwen4 and cancel all active requests?" :
+      action === "restart" ? "Restart Qwen4 and cancel all active requests?" : `Switch to ${mode} and cancel all active requests?`;
+    if (!confirm(msg)) return;
+  }
+  modelControlBusy = true;
+  renderModelControl({...((window.__stats || {}).model_control || {}), state: action === "switch" ? "switching" : action === "restart" ? "restarting" : action === "start" ? "starting" : "stopping"});
+  try {
+    const r = await fetch("/api/model/control", {method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({action, mode})});
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || !j.ok) throw new Error(j.error || `HTTP ${r.status}`);
+    toast("info", action === "stop" ? "Stopping Qwen4…" : action === "start" ? `Starting ${mode} mode…` :
+      action === "switch" ? `Switching to ${mode}…` : `Restarting ${mode}…`, "The Dashboard will remain available.", 7000);
+    if (typeof tick === "function") tick();
+  } catch (e) {
+    toast("error", "Model control failed", e.message || String(e), 6000);
+  } finally {
+    modelControlBusy = false;
+    if (window.__stats) renderModelControl(window.__stats.model_control);
+  }
+}
+$("model-start-btn").onclick = () => runModelControl("start");
+$("model-stop-btn").onclick = () => runModelControl("stop");
+$("model-restart-btn").onclick = () => runModelControl("restart");
+$("model-apply-btn").onclick = () => runModelControl("switch");
+
 // ---------------------------------------------------------------- model switch control
 let switchingTo = null;
 let switchTimer = null;
@@ -1693,6 +2215,7 @@ if ($("hdr-ablit")) $("hdr-ablit").onclick = () => { const t = document.querySel
 // ---------------------------------------------------------------- render
 function render(d) {
   window.__stats = d;
+  renderModelControl(d.model_control || {});
   const L = d.live || {}, hw = d.hw || {}, up = d.upstream || {}, st = d.static || {}, h = d.history || {};
   const reqs = d.requests || [], last = reqs.find((r) => r.status === 200 && !r.aborted);
   if (st.host) $("host").textContent = st.host.toUpperCase();
@@ -3760,7 +4283,7 @@ PAGE_ETAG = '"%s"' % hashlib.sha1(PAGE_BYTES).hexdigest()[:16]
 # ---------------------------------------------------------------- main
 
 def main():
-    global ARGS
+    global ARGS, MODEL_MANAGER
     here = os.path.dirname(os.path.abspath(__file__))
     p = argparse.ArgumentParser(description="Live monitor + chat + stats proxy for Qwen4-35B-A3B on PS5 (qwen4_server)")
     p.add_argument("--listen-host", default="0.0.0.0")
@@ -3773,8 +4296,32 @@ def main():
     p.add_argument("--model", help="Model checkpoint folder, to show its name and size")
     p.add_argument("--table", help="n-gram (PLE) table folder, to show its size")
     p.add_argument("--mtp", type=int, help="MTP speculative tokens, to show in About")
+    # Lifecycle manager defaults match the Qwen4 PS5 resident/hybrid recipes.
+    p.add_argument("--server-script", default=os.path.join(here, "qwen4_server.py"))
+    p.add_argument("--model-dir", default="/home/steam/ps5lm/qwen4")
+    p.add_argument("--pack-dir", default="/home/steam/ps5lm/qwen4")
+    p.add_argument("--engine-bin", default="/home/steam/ps5lm/build-qwen4/qwen4_flash_decode")
+    p.add_argument("--shaders-dir", default="/home/steam/ps5lm/build-qwen4/shaders")
+    p.add_argument("--vk-icd", default="/home/steam/ps5lm/mesa-ps5lm/radeon_icd.json")
+    p.add_argument("--max-ctx", type=int, default=0)
+    p.add_argument("--mtp-k", type=int, default=3)
+    p.add_argument("--kv-bits", type=int, default=4)
+    p.add_argument("--kv-store", default="/home/steam/ps5lm/qwen4/sessions")
+    p.add_argument("--kv-store-gb", type=int, default=16)
+    p.add_argument("--vision", default="auto")
+    p.add_argument("--ablit", default="auto")
+    p.add_argument("--start-timeout", type=int, default=180)
+    p.add_argument("--model-pid-file", default="/home/steam/ps5lm/qwen4/qwen4_server.pid")
+    p.add_argument("--model-log-dir", default="/home/steam/ps5lm/qwen4")
+    p.add_argument("--model-settings-file", default="/home/steam/ps5lm/qwen4/dashboard_model_settings.json")
     ARGS = p.parse_args()
+    ARGS.server_script = os.path.realpath(ARGS.server_script)
+    ARGS.model_dir = os.path.realpath(ARGS.model_dir)
+    ARGS.pack_dir = os.path.realpath(ARGS.pack_dir)
+    ARGS.engine_bin = os.path.realpath(ARGS.engine_bin)
+    ARGS.shaders_dir = os.path.realpath(ARGS.shaders_dir)
     ARGS.upstream_parsed = urlparse(ARGS.upstream)
+    MODEL_MANAGER = Qwen4ModelManager()
     load_history()
     load_static()
     threading.Thread(target=sampler, daemon=True).start()

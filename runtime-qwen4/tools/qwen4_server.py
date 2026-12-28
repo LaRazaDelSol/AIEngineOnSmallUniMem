@@ -61,7 +61,7 @@ class Engine:
                "--prefix", a.pack, "--max-ctx", str(a.max_ctx)]
         if a.engine_args:
             cmd += a.engine_args.split()
-        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1, start_new_session=True)
         ready = self.p.stdout.readline().split()
         if not ready or ready[0] != "READY":
             raise RuntimeError(f"engine failed to start: {ready}")
@@ -511,14 +511,45 @@ class Engine:
             self.lock.release()
 
     def close(self):
+        """Request a graceful engine shutdown, then clean up only its isolated process group."""
         with self._cond:
             self._closing = True
             self._cond.notify_all()
         try:
             self._send("Q")
-            self.p.wait(timeout=5)
-        except Exception:
-            self.p.kill()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+        try:
+            self.p.wait(timeout=8)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        # Engine was launched with start_new_session=True, so this process group
+        # contains only sudo + this Qwen4 engine, never the dashboard or shell.
+        try:
+            os.killpg(self.p.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            # The engine itself is started through sudo and may have root credentials.
+            subprocess.run(["sudo", "-n", "/bin/kill", "-TERM", "--", f"-{self.p.pid}"],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
+        try:
+            self.p.wait(timeout=3)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(self.p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            subprocess.run(["sudo", "-n", "/bin/kill", "-KILL", "--", f"-{self.p.pid}"],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
+        try:
+            self.p.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 class ChatTemplate:

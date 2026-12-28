@@ -1,0 +1,21 @@
+[Unit]
+Description=Qwen4 PS5 Dashboard and Model Lifecycle Controller
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=steam
+WorkingDirectory=/home/steam/ps5lm/src/runtime-qwen4/tools
+Environment=HOME=/home/steam
+Environment=PYTHONUNBUFFERED=1
+
+ExecStart=/usr/bin/python3 -u /home/steam/ps5lm/src/runtime-qwen4/tools/qwen4_dash.py --listen-host 0.0.0.0 --listen-port 8080 --upstream http://127.0.0.1:8081 --log /home/steam/ps5lm/qwen4/dash.jsonl --model /home/steam/ps5lm/qwen4 --engine-dir /home/steam/ps5lm/src/runtime-qwen4 --mtp 1
+
+Restart=on-failure
+RestartSec=3
+KillMode=process
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target

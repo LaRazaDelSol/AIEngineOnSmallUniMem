@@ -556,18 +556,17 @@ class Handler(BaseHTTPRequestHandler):
                 if live is None:
                     return self._send(404, json.dumps({"ok": False, "error": "Request is no longer active"}), "application/json")
                 live["cancel_requested"] = True
-                conn = live.get("conn")
+                sock = live.get("sock")
 
-            if conn is not None:
+            # Close the actual socket retained before HTTPResponse takes ownership.
+            if sock is not None:
                 try:
-                    sock = conn.sock
-                    if sock is not None:
-                        try:
-                            sock.shutdown(socket.SHUT_RDWR)
-                        except OSError:
-                            pass
-                    conn.close()
-                except Exception:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    sock.close()
+                except OSError:
                     pass
 
             return self._send(200, json.dumps({"ok": True, "requested": True, "rid": rid}), "application/json")
@@ -619,21 +618,46 @@ class Handler(BaseHTTPRequestHandler):
             "t0": t0, "first": None, "events": 0, "max_tokens": max_tokens,
             "path": self.path.split("?", 1)[0],
             "read_done": 0, "read_total": 0,
-            "cancel_requested": False, "conn": None,
+            "cancel_requested": False, "conn": None, "sock": None,
         }
         if tracked:
             with LOCK:
                 INFLIGHT[rid] = live
         status, info, aborted = 502, {}, False
+        conn = None
+        upstream_sock = None
+
+        def close_upstream_socket():
+            sock = upstream_sock
+            if sock is None:
+                return
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+
         try:
             conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=ARGS.timeout)
+
+            # Connect explicitly and retain the socket BEFORE getresponse().
+            # Streaming HTTPResponse may detach it from conn.sock.
+            conn.connect()
+            upstream_sock = conn.sock
+
             if tracked:
                 with LOCK:
                     live["conn"] = conn
+                    live["sock"] = upstream_sock
                     cancel_now = live["cancel_requested"]
                 if cancel_now:
                     aborted = True
+                    close_upstream_socket()
                     raise ConnectionAbortedError("request cancellation requested")
+
             conn.request(self.command, self.path, body=body, headers=headers)
             resp = conn.getresponse()
             status = resp.status
@@ -653,8 +677,11 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     self.wfile.write(chunk)
                     self.wfile.flush()
-                except (BrokenPipeError, ConnectionResetError):
-                    aborted = True        # client hung up; closing upstream stops generation
+                except OSError:
+                    # OpenCode/client disconnected: close the real upstream socket,
+                    # not just HTTPConnection (whose socket may already be detached).
+                    aborted = True
+                    close_upstream_socket()
                     break
                 if not tracked:
                     continue
@@ -697,15 +724,29 @@ class Handler(BaseHTTPRequestHandler):
                     pass
             conn.close()
         except Exception as e:
-            cancelled = tracked and bool(live.get("cancel_requested"))
+            with LOCK:
+                cancelled = tracked and bool(live.get("cancel_requested"))
+            if cancelled:
+                aborted = True
+                close_upstream_socket()
             if status == 502 and not cancelled:
                 try:
                     self._send(502, json.dumps({"error": f"dash: the PS5 engine server is unreachable: {e}"}), "application/json")
                 except Exception:
                     pass
         finally:
+            close_upstream_socket()
+            if conn is not None:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
             if tracked:
                 with LOCK:
+                    if live.get("cancel_requested"):
+                        aborted = True
+                    live["sock"] = None
+                    live["conn"] = None
                     INFLIGHT.pop(rid, None)
 
         if not tracked:

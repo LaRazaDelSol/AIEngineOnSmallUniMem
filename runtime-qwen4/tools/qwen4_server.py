@@ -192,45 +192,90 @@ class Engine:
                     os.unlink(req["vis_path"])
                 except OSError:
                     pass
+
         self._slot_seq = [[] for _ in range(max(1, self.max_batch))]
         self._active_batch = 1
         m0 = self._slot_meta[0]
-        m0.update({"active": True, "pos": len(req["ids"]), "prompt": len(req["ids"]), "gen": 0, "last_used": time.time()})
+        m0.update({
+            "active": True,
+            "pos": len(req["ids"]),
+            "prompt": len(req["ids"]),
+            "gen": 0,
+            "last_used": time.time()
+        })
         self._live_prompt_ids = None
-        self._send("G " + self._fmt_params(req["ids"], req["max_new"], req["sp"]))
-        sent_cancel = False
+
+        cancel_sent = threading.Event()
+        reader_done = threading.Event()
+        cancel_lock = threading.Lock()
+
+        def watch_cancel():
+            while not reader_done.wait(0.02):
+                if not req["cancelled"]():
+                    continue
+
+                with cancel_lock:
+                    if reader_done.is_set():
+                        return
+                    if not cancel_sent.is_set():
+                        try:
+                            self._send("X")
+                            cancel_sent.set()
+                        except (BrokenPipeError, OSError):
+                            return
+                return
+
+        self._send("G " + self._fmt_params(
+            req["ids"], req["max_new"], req["sp"]
+        ))
+
+        cancel_thread = threading.Thread(
+            target=watch_cancel,
+            name="qwen4-single-cancel",
+            daemon=True
+        )
+        cancel_thread.start()
+
         try:
             while True:
                 parts = self.p.stdout.readline().split()
+
                 if not parts:
                     req["q"].put(("E", "engine exited"))
                     return
+
                 if parts[0] == "T":
-                    if req["cancelled"]() and not sent_cancel:
-                        self._send("X")
-                        sent_cancel = True
                     m0["gen"] += 1
                     m0["pos"] += 1
                     req["q"].put(("T", int(parts[1])))
+
                 elif parts[0] == "P":
-                    if req["cancelled"]() and not sent_cancel:
-                        self._send("X")
-                        sent_cancel = True
                     if len(parts) >= 3:
                         req["q"].put(("P", int(parts[1]), int(parts[2])))
+
                 elif parts[0] == "D":
+                    with cancel_lock:
+                        reader_done.set()
+
                     st = dict(kv.split("=", 1) for kv in parts[1:])
                     self._record_done(st)
-                    if not sent_cancel and st.get("reason") in ("stop", "length"):
+
+                    if not cancel_sent.is_set() and st.get("reason") in ("stop", "length"):
                         self._live_prompt_ids = array.array("i", req["ids"])
+
                     m0["reused"] = int(st.get("reused", 0))
                     m0["tps"] = float(st.get("tps", 0))
                     req["q"].put(("D", st))
                     return
+
         finally:
+            reader_done.set()
+            cancel_thread.join(timeout=0.2)
+
             m0["active"] = False
             m0["last_used"] = time.time()
             self._active_batch = 0
+
             for i in range(self.max_batch):
                 self._slot_seq[i] = []
 

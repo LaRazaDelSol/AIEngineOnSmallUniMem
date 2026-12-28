@@ -44,6 +44,8 @@ import os
 import re
 import socket
 import subprocess
+import signal
+import sys
 import threading
 import time
 from collections import deque
@@ -73,6 +75,7 @@ ENGINE = {}                               # parsed from vLLM's /metrics
 EFFORT_MAP = {"none": "off", "max": "xhigh", "maximum": "xhigh", "medium": "high", "minimal": "low", "min": "low"}   # Qwen4 template: off | low | high | xhigh
 LAST_VIEW = [0.0]                         # when a browser last polled; sampling slows down when nobody watches
 ARGS = None
+MODEL_MANAGER = None
 
 
 # ---------------------------------------------------------------- stream parsing
@@ -244,7 +247,7 @@ def check_upstream():
         UPSTREAM.update(ok=status == 200, model=data[0].get("id") if data else None)
         _, h = _get_json("/health")   # ps5lm: READY line of the engine (slots, pool_gib, max_ctx, ...)
         UPSTREAM.update(ctx=int(h["max_ctx"]) if h.get("max_ctx") else None, slots=h.get("slots"), pool_gib=h.get("pool_gib"),
-                        resident_gib=h.get("resident_gib"))
+                        resident_gib=h.get("resident_gib"), mode=h.get("mode"), mtp=h.get("mtp"), pack=h.get("pack"))
     except Exception:
         UPSTREAM["ok"] = False
 
@@ -394,6 +397,392 @@ def load_static():
     STATIC.update(s)
 
 
+# ---------------------------------------------------------------- Qwen4 lifecycle control
+
+class Qwen4ModelManager:
+    """Owns the Qwen4 server lifecycle without ever stopping the dashboard."""
+
+    MODES = {
+        "resident": {"pack": "qwen4_265", "engine_mode": "resident", "label": "Resident · 2.65 bpw"},
+        "hybrid": {"pack": "qwen4_317", "engine_mode": "hybrid", "label": "Hybrid · 3.17 bpw"},
+    }
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.state = "stopped"
+        self.action = None
+        self.error = None
+        self.proc = None
+        self.current_mode = None
+        self.selected_mode = "resident"
+        self.pid_file = ARGS.model_pid_file
+        self.log_dir = ARGS.model_log_dir
+        self.settings_file = ARGS.model_settings_file
+        self._load_settings()
+
+    def _load_settings(self):
+        try:
+            with open(self.settings_file, encoding="utf-8") as f:
+                data = json.load(f)
+            if data.get("selected_mode") in self.MODES:
+                self.selected_mode = data["selected_mode"]
+        except (OSError, ValueError, TypeError):
+            pass
+
+    def _save_settings(self):
+        try:
+            os.makedirs(os.path.dirname(self.settings_file), exist_ok=True)
+            tmp = self.settings_file + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"selected_mode": self.selected_mode}, f)
+            os.replace(tmp, self.settings_file)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _proc_state(pid):
+        try:
+            raw = _read(f"/proc/{pid}/stat") or ""
+            tail = raw[raw.rfind(")") + 2:].split()
+            return tail[0] if tail else None
+        except Exception:
+            return None
+
+    @classmethod
+    def _alive(cls, pid):
+        state = cls._proc_state(pid)
+        return state is not None and state != "Z"
+
+    @staticmethod
+    def _cmdline(pid):
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                return f.read().replace(b"\0", b" ").decode(errors="replace").strip()
+        except OSError:
+            return ""
+
+    def _processes(self):
+        servers, engines, wrappers = [], [], []
+        server_script = os.path.realpath(ARGS.server_script)
+        engine_bin = os.path.realpath(ARGS.engine_bin)
+        try:
+            entries = os.scandir("/proc")
+        except OSError:
+            return servers, engines, wrappers
+        with entries:
+            for ent in entries:
+                if not ent.name.isdigit():
+                    continue
+                pid = int(ent.name)
+                cmd = self._cmdline(pid)
+                if not cmd:
+                    continue
+                # Match the Python script argument, not an option value such as
+                # --server-script (the Dashboard itself also knows this path).
+                argv = cmd.split()
+                script_arg = argv[1] if len(argv) > 1 else ""
+                try:
+                    is_server_script = (os.path.realpath(script_arg) == server_script or
+                                        (os.path.basename(script_arg) == "qwen4_server.py" and
+                                         script_arg == os.path.basename(server_script)))
+                except OSError:
+                    is_server_script = False
+                if is_server_script and os.path.basename(script_arg) == "qwen4_server.py":
+                    if self._alive(pid):
+                        servers.append((pid, cmd))
+                argv = cmd.split()
+                if argv and "--serve" in argv:
+                    first = argv[0]
+                    second = argv[1] if len(argv) > 1 else ""
+                    try:
+                        is_engine = os.path.realpath(first) == engine_bin
+                    except OSError:
+                        is_engine = False
+                    is_sudo_wrapper = (os.path.basename(first) == "sudo" and
+                                       any(os.path.realpath(arg) == engine_bin for arg in argv[1:5]))
+                    if self._alive(pid):
+                        if is_sudo_wrapper:
+                            wrappers.append((pid, cmd))
+                        elif is_engine:
+                            engines.append((pid, cmd))
+        return servers, engines, wrappers
+
+    @staticmethod
+    def _mode_from_cmd(cmd):
+        if "--mode hybrid" in cmd or "--mode=hybrid" in cmd or "qwen4_317" in cmd:
+            return "hybrid"
+        if "--mode resident" in cmd or "--mode=resident" in cmd or "qwen4_265" in cmd:
+            return "resident"
+        return None
+
+    def is_transitioning(self):
+        with self.lock:
+            return self.state in ("starting", "stopping", "switching", "restarting")
+
+    def status(self):
+        servers, engines, wrappers = self._processes()
+        with self.lock:
+            state = self.state
+            action = self.action
+            error = self.error
+            selected = self.selected_mode
+            current = self.current_mode
+        if state not in ("starting", "stopping", "switching", "restarting", "error"):
+            if servers:
+                detected = (UPSTREAM.get("mode") or self._mode_from_cmd(servers[0][1]))
+                current = detected or current
+                state = "running" if UPSTREAM.get("ok") else "starting"
+            else:
+                state = "stopped"
+                current = None
+        return {
+            "state": state,
+            "action": action,
+            "mode": current,
+            "selected_mode": selected,
+            "pack": self.MODES.get(current, {}).get("pack"),
+            "server_pid": servers[0][0] if servers else None,
+            "engine_pid": engines[0][0] if engines else None,
+            "api_ok": bool(UPSTREAM.get("ok") and servers),
+            "active_requests": len(INFLIGHT),
+            "error": error,
+            "log_dir": self.log_dir,
+        }
+
+    def select_mode(self, mode):
+        if not isinstance(mode, str) or mode not in self.MODES:
+            raise ValueError("Mode must be resident or hybrid")
+        with self.lock:
+            if self.state in ("starting", "stopping", "switching", "restarting"):
+                raise RuntimeError("Model lifecycle operation is already running")
+            self.selected_mode = mode
+            self._save_settings()
+        return self.status()
+
+    def request(self, action, mode=None):
+        if action not in ("start", "stop", "restart", "switch"):
+            raise ValueError("Action must be start, stop, restart, or switch")
+        if mode is None:
+            mode = self.selected_mode
+        if not isinstance(mode, str) or mode not in self.MODES:
+            raise ValueError("Mode must be resident or hybrid")
+        with self.lock:
+            if self.state in ("starting", "stopping", "switching", "restarting"):
+                raise RuntimeError("Another model lifecycle operation is already in progress")
+            if action == "start" and self._processes()[0]:
+                raise RuntimeError("Qwen4 is already running; use Switch Mode or Restart")
+            self.error = None
+            self.action = action
+            self.selected_mode = mode
+            self._save_settings()
+            self.state = {"start": "starting", "stop": "stopping", "restart": "restarting", "switch": "switching"}[action]
+        threading.Thread(target=self._run_action, args=(action, mode), daemon=True,
+                         name="qwen4-model-lifecycle").start()
+        return self.status()
+
+    def _cancel_dashboard_requests(self):
+        with LOCK:
+            live_items = list(INFLIGHT.values())
+            for item in live_items:
+                item["cancel_requested"] = True
+            sockets = [item.get("sock") for item in live_items if item.get("sock") is not None]
+        for sock in sockets:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            with LOCK:
+                if not INFLIGHT:
+                    return
+            time.sleep(0.1)
+
+    @staticmethod
+    def _signal_pid(pid, sig):
+        try:
+            os.kill(pid, sig)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            # The flash-decode process may run as root via sudo while the Dashboard runs as steam.
+            sig_name = signal.Signals(sig).name.replace("SIG", "")
+            try:
+                result = subprocess.run(
+                    ["sudo", "-n", "/bin/kill", f"-{sig_name}", str(pid)],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE, text=True, timeout=4,
+                )
+            except Exception as e:
+                raise RuntimeError(f"Could not signal Qwen4 PID {pid} via sudo: {e}")
+            if result.returncode != 0:
+                raise RuntimeError(f"sudo could not signal Qwen4 PID {pid}: {result.stderr.strip()}")
+            return True
+
+    def _wait_for_exit(self, pids, seconds):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if not any(self._alive(pid) for pid in pids):
+                return True
+            time.sleep(0.2)
+        return not any(self._alive(pid) for pid in pids)
+
+    def _stop_model(self):
+        # First cancel proxy streams so qwen4_server's per-request cancellation watcher can send X.
+        self._cancel_dashboard_requests()
+        servers, engines, wrappers = self._processes()
+        for pid, _ in servers:
+            self._signal_pid(pid, signal.SIGTERM)
+
+        server_pids = [pid for pid, _ in servers]
+        engine_pids = [pid for pid, _ in engines]
+        wrapper_pids = [pid for pid, _ in wrappers]
+
+        # Let qwen4_server run Engine.close() and send Q first.
+        self._wait_for_exit(server_pids, 15.0)
+        servers, engines, wrappers = self._processes()
+        if engines:
+            # Legacy engine launches were not isolated into their own process group.
+            # Signal only processes whose command line matches this configured Qwen4 engine.
+            for pid, _ in engines:
+                self._signal_pid(pid, signal.SIGTERM)
+            for pid, _ in wrappers:
+                self._signal_pid(pid, signal.SIGTERM)
+            self._wait_for_exit([pid for pid, _ in engines + wrappers], 6.0)
+
+        servers, engines, wrappers = self._processes()
+        remaining_engines = [pid for pid, _ in engines + wrappers]
+        if remaining_engines:
+            # Last-resort escalation is limited to the exact qwen4_flash_decode command line.
+            for pid in remaining_engines:
+                self._signal_pid(pid, signal.SIGKILL)
+            self._wait_for_exit(remaining_engines, 2.0)
+
+        servers, _, _ = self._processes()
+        remaining_servers = [pid for pid, _ in servers]
+        if remaining_servers:
+            # Only the configured qwen4_server.py processes are eligible for escalation.
+            for pid in remaining_servers:
+                self._signal_pid(pid, signal.SIGKILL)
+            self._wait_for_exit(remaining_servers, 2.0)
+
+        servers, engines, wrappers = self._processes()
+        if servers or engines or wrappers:
+            raise RuntimeError("Some Qwen4 processes remain: " + ", ".join(str(p) for p, _ in servers + engines + wrappers))
+
+        try:
+            with open(self.pid_file, encoding="utf-8") as f:
+                old_pid = int(f.read().strip())
+            if not self._alive(old_pid):
+                os.unlink(self.pid_file)
+        except (OSError, ValueError):
+            pass
+        with LOCK:
+            INFLIGHT.clear()
+        UPSTREAM["ok"] = False
+        UPSTREAM["mode"] = None
+        return True
+
+    def _start_model(self, mode):
+        cfg = self.MODES[mode]
+        servers, engines, wrappers = self._processes()
+        if servers or engines or wrappers:
+            raise RuntimeError("A Qwen4 server or engine process is already running")
+        for path, desc in ((ARGS.server_script, "qwen4_server.py"),
+                           (ARGS.model_dir + "/tokenizer.json", "tokenizer.json"),
+                           (ARGS.pack_dir + "/" + cfg["pack"] + ".pack", cfg["pack"] + ".pack"),
+                           (ARGS.engine_bin, "qwen4_flash_decode")):
+            if not os.path.isfile(path):
+                raise RuntimeError(f"Required {desc} was not found: {path}")
+        if not os.path.isdir(ARGS.shaders_dir):
+            raise RuntimeError(f"Shader directory was not found: {ARGS.shaders_dir}")
+        os.makedirs(self.log_dir, exist_ok=True)
+        log_path = os.path.join(self.log_dir, f"qwen4_server_{mode}.log")
+        engine_args = (
+            f"--mode {cfg['engine_mode']} --mtp --mtp-k {ARGS.mtp_k} --mtp-gate -1 "
+            f"--kv-bits {ARGS.kv_bits} --kv-store {ARGS.kv_store} "
+            f"--kv-store-gb {ARGS.kv_store_gb} --vision {ARGS.vision} --ablit {ARGS.ablit}"
+        )
+        cmd = [
+            sys.executable, ARGS.server_script,
+            "--model", ARGS.model_dir,
+            "--pack-dir", ARGS.pack_dir,
+            "--pack", cfg["pack"],
+            "--max-ctx", str(ARGS.max_ctx),
+            "--bin", ARGS.engine_bin,
+            "--shaders", ARGS.shaders_dir,
+            "--port", str(ARGS.upstream_parsed.port or 8081),
+            "--vk-icd", ARGS.vk_icd,
+            "--engine-args", engine_args,
+        ]
+        with open(log_path, "a", encoding="utf-8", buffering=1) as log:
+            proc = subprocess.Popen(
+                cmd, cwd=os.path.dirname(ARGS.server_script),
+                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                start_new_session=True, close_fds=True,
+            )
+        self.proc = proc
+        with open(self.pid_file + ".tmp", "w", encoding="utf-8") as f:
+            f.write(str(proc.pid) + "\n")
+        os.replace(self.pid_file + ".tmp", self.pid_file)
+
+        deadline = time.monotonic() + ARGS.start_timeout
+        last_error = ""
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                try:
+                    tail = Path(log_path).read_text(errors="replace").splitlines()[-25:]
+                    last_error = "\n".join(tail)
+                except OSError:
+                    pass
+                raise RuntimeError(f"Qwen4 server exited during startup (code {proc.returncode}). {last_error}")
+            try:
+                u = ARGS.upstream_parsed
+                conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=2)
+                conn.request("GET", "/health")
+                response = conn.getresponse()
+                data = json.loads(response.read() or b"{}")
+                conn.close()
+                if response.status == 200:
+                    actual_mode = data.get("mode") or cfg["engine_mode"]
+                    if actual_mode != cfg["engine_mode"]:
+                        raise RuntimeError(f"Engine started in {actual_mode}, expected {cfg['engine_mode']}")
+                    UPSTREAM.update(ok=True, mode=actual_mode, model=data.get("model", "qwen4-35b-a3b-ps5"),
+                                    ctx=data.get("max_ctx"), slots=data.get("slots"),
+                                    pool_gib=data.get("pool_gib"), resident_gib=data.get("resident_gib"))
+                    with self.lock:
+                        self.current_mode = mode
+                    return True
+            except RuntimeError:
+                raise
+            except Exception as e:
+                last_error = str(e)
+            time.sleep(1.0)
+        raise TimeoutError(f"Qwen4 did not become healthy within {ARGS.start_timeout}s. Last check: {last_error}. Log: {log_path}")
+
+    def _run_action(self, action, mode):
+        try:
+            if action in ("stop", "restart", "switch"):
+                self._stop_model()
+            if action in ("start", "restart", "switch"):
+                self._start_model(mode)
+            with self.lock:
+                self.state = "running" if action != "stop" else "stopped"
+                self.current_mode = mode if action != "stop" else None
+                self.error = None
+                self.action = None
+        except Exception as e:
+            with self.lock:
+                self.state = "error"
+                self.error = str(e)
+                self.action = action
+
+
 # ---------------------------------------------------------------- request records
 
 def record(rec):
@@ -446,6 +835,7 @@ def stats():
         "live": live_state(),
         "upstream": dict(UPSTREAM),
         "engine": dict(ENGINE),
+        "model_control": MODEL_MANAGER.status() if MODEL_MANAGER else {"state": "unavailable"},
         "hw": hw,
         "history": hist,
         "static": STATIC,
@@ -501,6 +891,38 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/stats":
             LAST_VIEW[0] = time.time()
             return self._send(200, json.dumps(stats(), separators=(",", ":")), "application/json")
+        if path == "/api/model/status":
+            return self._send(200, json.dumps(MODEL_MANAGER.status(), separators=(",", ":")), "application/json")
+        if path == "/api/requests":
+            now = time.perf_counter()
+            with LOCK:
+                items = []
+                for rid, v in INFLIGHT.items():
+                    first = v.get("first")
+                    done = int(v.get("read_done", 0) or 0)
+                    total = int(v.get("read_total", 0) or 0)
+                    if first is not None:
+                        state = "generating"
+                    elif total > 0 and done < total:
+                        state = "reading"
+                    elif total > 0:
+                        state = "starting"
+                    else:
+                        state = "waiting"
+                    items.append({
+                        "rid": rid,
+                        "path": v.get("path", ""),
+                        "elapsed": round(now - v["t0"], 1),
+                        "state": state,
+                        "read_done": done,
+                        "read_total": total,
+                        "generated": int(v.get("events", 0) or 0),
+                        "max_tokens": v.get("max_tokens"),
+                        "cancel_requested": bool(v.get("cancel_requested")),
+                    })
+            items.sort(key=lambda x: x["rid"])
+            LAST_VIEW[0] = time.time()
+            return self._send(200, json.dumps({"requests": items}, separators=(",", ":")), "application/json")
         if path == "/licenses":
             return self._send(200, LICENSES, "text/plain; charset=utf-8", "max-age=86400")
         if path == "/favicon.ico":
@@ -508,6 +930,59 @@ class Handler(BaseHTTPRequestHandler):
         return self.proxy()
 
     def do_POST(self):
+        path = self.path.split("?", 1)[0]
+        if path == "/api/model/control":
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length < 1 or length > 4096:
+                    raise ValueError("invalid request size")
+                payload = json.loads(self.rfile.read(length))
+                if not isinstance(payload, dict):
+                    raise ValueError("JSON object required")
+                action = payload.get("action")
+                mode = payload.get("mode")
+                if action == "select":
+                    result = MODEL_MANAGER.select_mode(mode)
+                    return self._send(200, json.dumps({"ok": True, "model": result}), "application/json")
+                result = MODEL_MANAGER.request(action, mode)
+                return self._send(202, json.dumps({"ok": True, "accepted": True, "model": result}), "application/json")
+            except ValueError as e:
+                return self._send(400, json.dumps({"ok": False, "error": str(e)}), "application/json")
+            except RuntimeError as e:
+                return self._send(409, json.dumps({"ok": False, "error": str(e)}), "application/json")
+            except Exception as e:
+                return self._send(500, json.dumps({"ok": False, "error": str(e)}), "application/json")
+        if path == "/api/cancel":
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length < 1 or length > 4096:
+                    raise ValueError("invalid request size")
+                payload = json.loads(self.rfile.read(length))
+                rid = payload.get("rid") if isinstance(payload, dict) else None
+                if isinstance(rid, bool) or not isinstance(rid, int):
+                    raise ValueError("rid must be an integer")
+            except Exception as e:
+                return self._send(400, json.dumps({"ok": False, "error": str(e)}), "application/json")
+
+            with LOCK:
+                live = INFLIGHT.get(rid)
+                if live is None:
+                    return self._send(404, json.dumps({"ok": False, "error": "Request is no longer active"}), "application/json")
+                live["cancel_requested"] = True
+                sock = live.get("sock")
+
+            # Close the actual socket retained before HTTPResponse takes ownership.
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+            return self._send(200, json.dumps({"ok": True, "requested": True, "rid": rid}), "application/json")
         return self.proxy()
 
     def do_OPTIONS(self):
@@ -523,8 +998,20 @@ class Handler(BaseHTTPRequestHandler):
                 if isinstance(req, dict):
                     stream = bool(req.get("stream"))
                     max_tokens = req.get("max_tokens") or req.get("max_completion_tokens") or req.get("max_output_tokens")
-                    changed = self.path.startswith(("/v1/chat/completions", "/v1/responses", "/v1/messages")) \
-                        and normalize_effort(req)
+                    tracked_path = self.path.startswith(("/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages"))
+                    if tracked_path and not max_tokens:
+                        max_tokens = 131072
+                        if self.path.startswith(("/v1/chat/completions", "/v1/completions")):
+                            req["max_tokens"] = max_tokens
+                        elif self.path.startswith("/v1/responses"):
+                            req["max_output_tokens"] = max_tokens
+                        elif self.path.startswith("/v1/messages"):
+                            req["max_tokens"] = max_tokens
+                        changed = True
+                    else:
+                        changed = False
+                    changed = (self.path.startswith(("/v1/chat/completions", "/v1/responses", "/v1/messages"))
+                               and normalize_effort(req)) or changed
                     # ask for token usage in streams so stats work; harmless to clients
                     if stream and self.path.startswith("/v1/chat/completions") and "stream_options" not in req:
                         req["stream_options"] = {"include_usage": True}
@@ -538,15 +1025,54 @@ class Handler(BaseHTTPRequestHandler):
         headers["Content-Length"] = str(len(body))
         u = ARGS.upstream_parsed
         tracked = self.command == "POST" and self.path.startswith(TRACKED_PATHS)
+        if tracked and MODEL_MANAGER and MODEL_MANAGER.is_transitioning():
+            return self._send(503, json.dumps({"error": "Qwen4 model is starting, stopping, or switching modes."}), "application/json")
         rid = next(IDS)
         t0 = time.perf_counter()
-        live = {"t0": t0, "first": None, "events": 0, "max_tokens": max_tokens}
+        live = {
+            "t0": t0, "first": None, "events": 0, "max_tokens": max_tokens,
+            "path": self.path.split("?", 1)[0],
+            "read_done": 0, "read_total": 0,
+            "cancel_requested": False, "conn": None, "sock": None,
+        }
         if tracked:
             with LOCK:
                 INFLIGHT[rid] = live
         status, info, aborted = 502, {}, False
+        conn = None
+        upstream_sock = None
+
+        def close_upstream_socket():
+            sock = upstream_sock
+            if sock is None:
+                return
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+
         try:
             conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=ARGS.timeout)
+
+            # Connect explicitly and retain the socket BEFORE getresponse().
+            # Streaming HTTPResponse may detach it from conn.sock.
+            conn.connect()
+            upstream_sock = conn.sock
+
+            if tracked:
+                with LOCK:
+                    live["conn"] = conn
+                    live["sock"] = upstream_sock
+                    cancel_now = live["cancel_requested"]
+                if cancel_now:
+                    aborted = True
+                    close_upstream_socket()
+                    raise ConnectionAbortedError("request cancellation requested")
+
             conn.request(self.command, self.path, body=body, headers=headers)
             resp = conn.getresponse()
             status = resp.status
@@ -566,8 +1092,11 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     self.wfile.write(chunk)
                     self.wfile.flush()
-                except (BrokenPipeError, ConnectionResetError):
-                    aborted = True        # client hung up; closing upstream stops generation
+                except OSError:
+                    # OpenCode/client disconnected: close the real upstream socket,
+                    # not just HTTPConnection (whose socket may already be detached).
+                    aborted = True
+                    close_upstream_socket()
                     break
                 if not tracked:
                     continue
@@ -578,6 +1107,16 @@ class Handler(BaseHTTPRequestHandler):
                 while b"\n" in buf:
                     line, buf = buf.split(b"\n", 1)
                     line = line.strip()
+                    if line.startswith(b": prefill "):
+                        try:
+                            m = re.match(rb": prefill\s+(\d+)/(\d+)", line)
+                            if m:
+                                with LOCK:
+                                    live["read_done"] = int(m.group(1))
+                                    live["read_total"] = int(m.group(2))
+                        except Exception:
+                            pass
+                        continue
                     if not line.startswith(b"data:"):
                         continue
                     data = line[5:].strip()
@@ -589,9 +1128,10 @@ class Handler(BaseHTTPRequestHandler):
                         continue
                     merge_usage(info, obj)
                     if is_token_event(obj, data):
-                        live["events"] += 1
-                        if live["first"] is None:
-                            live["first"] = time.perf_counter()
+                        with LOCK:
+                            live["events"] += 1
+                            if live["first"] is None:
+                                live["first"] = time.perf_counter()
             if tracked and whole:
                 try:
                     merge_usage(info, json.loads(b"".join(whole)))
@@ -599,14 +1139,29 @@ class Handler(BaseHTTPRequestHandler):
                     pass
             conn.close()
         except Exception as e:
-            if status == 502:
+            with LOCK:
+                cancelled = tracked and bool(live.get("cancel_requested"))
+            if cancelled:
+                aborted = True
+                close_upstream_socket()
+            if status == 502 and not cancelled:
                 try:
                     self._send(502, json.dumps({"error": f"dash: the PS5 engine server is unreachable: {e}"}), "application/json")
                 except Exception:
                     pass
         finally:
+            close_upstream_socket()
+            if conn is not None:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
             if tracked:
                 with LOCK:
+                    if live.get("cancel_requested"):
+                        aborted = True
+                    live["sock"] = None
+                    live["conn"] = None
                     INFLIGHT.pop(rid, None)
 
         if not tracked:
@@ -1053,6 +1608,7 @@ main{flex:1;min-height:0;display:flex}.view{flex:1;min-height:0;display:flex;fle
 .ctrl-card{display:flex;flex-direction:column;gap:var(--st-s-3);min-width:0;overflow:hidden}
 .ctrl-head{display:flex;align-items:center;justify-content:space-between;gap:var(--st-s-3);flex-wrap:wrap}
 .ctrl-actions{display:flex;align-items:center;gap:var(--st-s-2)}
+.model-control-row{display:flex;align-items:center;flex-wrap:wrap;gap:10px}.model-control-row label{font-size:var(--st-fs-xs);font-weight:650;color:var(--st-ink-muted)}.model-control-row select{min-width:190px}.model-control-actions{flex-wrap:wrap}.model-control-actions button:disabled,.model-control-row select:disabled{opacity:.5;cursor:not-allowed}#model-control-badge{margin-left:8px}#model-control-badge[data-state="running"]{color:var(--st-accent-text);background:var(--st-accent-tint)}#model-control-badge[data-state="starting"],#model-control-badge[data-state="switching"],#model-control-badge[data-state="restarting"],#model-control-badge[data-state="stopping"]{color:var(--st-warn-text);background:var(--st-warn-tint)}#model-control-badge[data-state="error"]{color:var(--st-danger-text);background:var(--st-danger-tint)}@media(max-width:700px){.model-control-row{align-items:stretch;flex-direction:column}.model-control-row select{width:100%}.model-control-actions button{flex:1 1 42%}}
 .model-grid{display:flex;flex-wrap:nowrap;align-items:flex-start;gap:10px;overflow-x:auto;overflow-y:visible;padding:4px 2px 8px;margin:-4px -2px -4px;scrollbar-width:thin;scrollbar-color:var(--st-line) transparent;-webkit-overflow-scrolling:touch}
 .model-grid::-webkit-scrollbar{height:6px}
 .model-grid::-webkit-scrollbar-thumb{background:var(--st-line);border-radius:999px}
@@ -1112,6 +1668,28 @@ main{flex:1;min-height:0;display:flex}.view{flex:1;min-height:0;display:flex;fle
 @media (max-width:640px){.st-model-sel{display:none}.batch-grid{grid-template-columns:1fr}}
 </style>
 <script>try{const v=localStorage.getItem("q4dash.theme");document.documentElement.dataset.theme=(v&&JSON.parse(v))||(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+
+<style>
+#queue-open{margin-left:auto;white-space:nowrap}
+#queue-scrim{position:fixed;inset:0;background:rgba(0,0,0,.48);z-index:59}
+#queue-drawer{position:fixed;z-index:60;top:0;right:0;bottom:0;width:440px;max-width:100vw;background:var(--st-surface);border-left:1px solid var(--st-line);box-shadow:var(--st-sh-pop);display:flex;flex-direction:column}
+#queue-drawer[hidden],#queue-scrim[hidden]{display:none}
+.queue-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:18px 20px;border-bottom:1px solid var(--st-line)}
+.queue-body{padding:14px;overflow:auto;display:flex;flex-direction:column;gap:10px}
+.queue-item{border:1px solid var(--st-line);border-radius:12px;padding:13px;display:flex;flex-direction:column;gap:8px;min-width:0}
+.queue-item__top{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.queue-item__path{font:12px/1.5 monospace;overflow-wrap:anywhere;color:var(--st-ink-muted)}
+.queue-item__meta{font-size:12px;color:var(--st-ink-muted);display:flex;gap:12px;flex-wrap:wrap}
+.queue-item__progress{height:5px;background:var(--st-line);border-radius:8px;overflow:hidden}
+.queue-item__progress>span{display:block;height:100%;background:var(--st-accent)}
+.queue-item__actions{display:flex;justify-content:flex-end}
+.queue-state{font-size:12px;font-weight:650}
+.queue-state[data-state="generating"]{color:var(--st-accent)}
+.queue-state[data-state="reading"]{color:var(--st-info)}
+.queue-state[data-state="waiting"],.queue-state[data-state="starting"]{color:var(--st-warn)}
+@media(max-width:600px){#queue-drawer{width:100vw}}
+</style>
+
 </head>
 <body>
 <svg xmlns="http://www.w3.org/2000/svg" style="display:none"><symbol id="i-chat" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M21 11.5C21 16.194 16.971 20 12 20C10.8 20 9.65 19.78 8.6 19.37L4 20.5L5.2 16.8C3.83 15.34 3 13.5 3 11.5C3 6.806 7.029 3 12 3C16.971 3 21 6.806 21 11.5Z" fill="currentColor"></path><path d="M21 11.5C21 16.194 16.971 20 12 20C10.8 20 9.65 19.78 8.6 19.37L4 20.5L5.2 16.8C3.83 15.34 3 13.5 3 11.5C3 6.806 7.029 3 12 3C16.971 3 21 6.806 21 11.5Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M8 11.5H8.01M12 11.5H12.01M16 11.5H16.01" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-activity" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M2 12C2 7.286 2 4.929 3.464 3.464C4.929 2 7.286 2 12 2C16.714 2 19.071 2 20.536 3.464C22 4.929 22 7.286 22 12C22 16.714 22 19.071 20.536 20.536C19.071 22 16.714 22 12 22C7.286 22 4.929 22 3.464 20.536C2 19.071 2 16.714 2 12Z" fill="currentColor"></path><path d="M2 12C2 7.286 2 4.929 3.464 3.464C4.929 2 7.286 2 12 2C16.714 2 19.071 2 20.536 3.464C22 4.929 22 7.286 22 12C22 16.714 22 19.071 20.536 20.536C19.071 22 16.714 22 12 22C7.286 22 4.929 22 3.464 20.536C2 19.071 2 16.714 2 12Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M6 12.5H8.5L10.5 8L13.5 16L15.5 11.5H18" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-info" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M22 12C22 17.5228 17.5228 22 12 22C6.47715 22 2 17.5228 2 12C2 6.47715 6.47715 2 12 2C17.5228 2 22 6.47715 22 12Z" fill="currentColor"></path><path d="M22 12C22 17.5228 17.5228 22 12 22C6.47715 22 2 17.5228 2 12C2 6.47715 6.47715 2 12 2C17.5228 2 22 6.47715 22 12Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M12 11V16.5M12 7.5H12.01" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-gauge" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M2 15C2 9.477 6.477 5 12 5C17.523 5 22 9.477 22 15C22 16.5 21.7 17.8 21.1 19H2.9C2.3 17.8 2 16.5 2 15Z" fill="currentColor"></path><path d="M2 15C2 9.477 6.477 5 12 5C17.523 5 22 9.477 22 15C22 16.5 21.7 17.8 21.1 19H2.9C2.3 17.8 2 16.5 2 15Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M12 15L16 10.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M13 15C13 15.552 12.552 16 12 16C11.448 16 11 15.552 11 15C11 14.448 11.448 14 12 14C12.552 14 13 14.448 13 15Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-gpu" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M2 7.5C2 6.12 3.12 5 4.5 5H19.5C20.88 5 22 6.12 22 7.5V15.5C22 16.88 20.88 18 19.5 18H4.5C3.12 18 2 16.88 2 15.5V7.5Z" fill="currentColor"></path><path d="M2 7.5C2 6.12 3.12 5 4.5 5H19.5C20.88 5 22 6.12 22 7.5V15.5C22 16.88 20.88 18 19.5 18H4.5C3.12 18 2 16.88 2 15.5V7.5Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M12.5 11.5C12.5 13.433 10.933 15 9 15C7.067 15 5.5 13.433 5.5 11.5C5.5 9.567 7.067 8 9 8C10.933 8 12.5 9.567 12.5 11.5Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M16 9V14M19 9V14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M6 18V20.5M10 18V20.5M14 18V20.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-layers" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M12 3L22 8L12 13L2 8L12 3Z" fill="currentColor"></path><path d="M12 3L22 8L12 13L2 8L12 3Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M2 12L12 17L22 12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M2 16L12 21L22 16" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-thermometer" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M14 14.76V5C14 3.895 13.105 3 12 3C10.895 3 10 3.895 10 5V14.76C8.8 15.45 8 16.73 8 18.2C8 20.4 9.8 22 12 22C14.2 22 16 20.4 16 18.2C16 16.73 15.2 15.45 14 14.76Z" fill="currentColor"></path><path d="M14 14.76V5C14 3.895 13.105 3 12 3C10.895 3 10 3.895 10 5V14.76C8.8 15.45 8 16.73 8 18.2C8 20.4 9.8 22 12 22C14.2 22 16 20.4 16 18.2C16 16.73 15.2 15.45 14 14.76Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M12 17.5V9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-bolt" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M13 2L4 14H11L10 22L20 9.5H13L13 2Z" fill="currentColor"></path><path d="M13 2L4 14H11L10 22L20 9.5H13L13 2Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-memory" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M2 8C2 6.895 2.895 6 4 6H20C21.105 6 22 6.895 22 8V15H2V8Z" fill="currentColor"></path><path d="M2 8C2 6.895 2.895 6 4 6H20C21.105 6 22 6.895 22 8V15H2V8Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M6 9.5V11.5M10 9.5V11.5M14 9.5V11.5M18 9.5V11.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M4 15V18M8 15V18M12 15V18M16 15V18M20 15V18" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-cpu" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M6 9C6 7.343 7.343 6 9 6H15C16.657 6 18 7.343 18 9V15C18 16.657 16.657 18 15 18H9C7.343 18 6 16.657 6 15V9Z" fill="currentColor"></path><path d="M6 9C6 7.343 7.343 6 9 6H15C16.657 6 18 7.343 18 9V15C18 16.657 16.657 18 15 18H9C7.343 18 6 16.657 6 15V9Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M10 11C10 10.448 10.448 10 11 10H13C13.552 10 14 10.448 14 11V13C14 13.552 13.552 14 13 14H11C10.448 14 10 13.552 10 13V11Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M9.5 2.5V6M14.5 2.5V6M9.5 18V21.5M14.5 18V21.5M2.5 9.5H6M2.5 14.5H6M18 9.5H21.5M18 14.5H21.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-disk" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M2 9C2 7.343 3.343 6 5 6H19C20.657 6 22 7.343 22 9V15C22 16.657 20.657 18 19 18H5C3.343 18 2 16.657 2 15V9Z" fill="currentColor"></path><path d="M2 9C2 7.343 3.343 6 5 6H19C20.657 6 22 7.343 22 9V15C22 16.657 20.657 18 19 18H5C3.343 18 2 16.657 2 15V9Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M6 12H12.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M17.5 12H17.51" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-copy" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M8 10C8 8.895 8.895 8 10 8H18C19.105 8 20 8.895 20 10V18C20 19.105 19.105 20 18 20H10C8.895 20 8 19.105 8 18V10Z" fill="currentColor"></path><path d="M8 10C8 8.895 8.895 8 10 8H18C19.105 8 20 8.895 20 10V18C20 19.105 19.105 20 18 20H10C8.895 20 8 19.105 8 18V10Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M16 8V6C16 4.895 15.105 4 14 4H6C4.895 4 4 4.895 4 6V14C4 15.105 4.895 16 6 16H8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-check" viewBox="0 0 24 24" fill="none"><path d="M4.5 12.5L9.5 17.5L19.5 6.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-sun" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M16 12C16 14.209 14.209 16 12 16C9.791 16 8 14.209 8 12C8 9.791 9.791 8 12 8C14.209 8 16 9.791 16 12Z" fill="currentColor"></path><path d="M16 12C16 14.209 14.209 16 12 16C9.791 16 8 14.209 8 12C8 9.791 9.791 8 12 8C14.209 8 16 9.791 16 12Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M12 2V4M12 20V22M4.93 4.93L6.34 6.34M17.66 17.66L19.07 19.07M2 12H4M20 12H22M4.93 19.07L6.34 17.66M17.66 6.34L19.07 4.93" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-moon" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M21 12.79A9 9 0 1 1 11.21 3A7 7 0 0 0 21 12.79Z" fill="currentColor"></path><path d="M21 12.79A9 9 0 1 1 11.21 3A7 7 0 0 0 21 12.79Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-attach" viewBox="0 0 24 24" fill="none"><path d="M21.44 11.05L12.25 20.24A6 6 0 0 1 3.76 11.75L12.33 3.18A4 4 0 1 1 18 8.84L9.41 17.41A2 2 0 0 1 6.58 14.58L15.07 6.1" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-new-chat" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M21 11.5C21 16.194 16.971 20 12 20C10.8 20 9.65 19.78 8.6 19.37L4 20.5L5.2 16.8C3.83 15.34 3 13.5 3 11.5C3 6.806 7.029 3 12 3C16.971 3 21 6.806 21 11.5Z" fill="currentColor"></path><path d="M21 11.5C21 16.194 16.971 20 12 20C10.8 20 9.65 19.78 8.6 19.37L4 20.5L5.2 16.8C3.83 15.34 3 13.5 3 11.5C3 6.806 7.029 3 12 3C16.971 3 21 6.806 21 11.5Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M12 8.5V14.5M9 11.5H15" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-download" viewBox="0 0 24 24" fill="none"><path d="M4 15V17C4 18.657 5.343 20 7 20H17C18.657 20 20 18.657 20 17V15" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M12 4V14M12 14L8 10M12 14L16 10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-settings" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M12.22 2H11.78A2 2 0 0 0 9.78 4V4.18A2 2 0 0 1 8.78 5.91L8.35 6.16A2 2 0 0 1 6.35 6.16L6.2 6.08A2 2 0 0 0 3.47 6.81L3.25 7.19A2 2 0 0 0 3.98 9.92L4.13 10.02A2 2 0 0 1 5.13 11.74V12.25A2 2 0 0 1 4.13 13.99L3.98 14.08A2 2 0 0 0 3.25 16.81L3.47 17.19A2 2 0 0 0 6.2 17.92L6.35 17.84A2 2 0 0 1 8.35 17.84L8.78 18.09A2 2 0 0 1 9.78 19.82V20A2 2 0 0 0 11.78 22H12.22A2 2 0 0 0 14.22 20V19.82A2 2 0 0 1 15.22 18.09L15.65 17.84A2 2 0 0 1 17.65 17.84L17.8 17.92A2 2 0 0 0 20.53 17.19L20.75 16.8A2 2 0 0 0 20.02 14.07L19.87 13.99A2 2 0 0 1 18.87 12.25V11.75A2 2 0 0 1 19.87 10.01L20.02 9.92A2 2 0 0 0 20.75 7.19L20.53 6.81A2 2 0 0 0 17.8 6.08L17.65 6.16A2 2 0 0 1 15.65 6.16L15.22 5.91A2 2 0 0 1 14.22 4.18V4A2 2 0 0 0 12.22 2Z" fill="currentColor"></path><path d="M12.22 2H11.78A2 2 0 0 0 9.78 4V4.18A2 2 0 0 1 8.78 5.91L8.35 6.16A2 2 0 0 1 6.35 6.16L6.2 6.08A2 2 0 0 0 3.47 6.81L3.25 7.19A2 2 0 0 0 3.98 9.92L4.13 10.02A2 2 0 0 1 5.13 11.74V12.25A2 2 0 0 1 4.13 13.99L3.98 14.08A2 2 0 0 0 3.25 16.81L3.47 17.19A2 2 0 0 0 6.2 17.92L6.35 17.84A2 2 0 0 1 8.35 17.84L8.78 18.09A2 2 0 0 1 9.78 19.82V20A2 2 0 0 0 11.78 22H12.22A2 2 0 0 0 14.22 20V19.82A2 2 0 0 1 15.22 18.09L15.65 17.84A2 2 0 0 1 17.65 17.84L17.8 17.92A2 2 0 0 0 20.53 17.19L20.75 16.8A2 2 0 0 0 20.02 14.07L19.87 13.99A2 2 0 0 1 18.87 12.25V11.75A2 2 0 0 1 19.87 10.01L20.02 9.92A2 2 0 0 0 20.75 7.19L20.53 6.81A2 2 0 0 0 17.8 6.08L17.65 6.16A2 2 0 0 1 15.65 6.16L15.22 5.91A2 2 0 0 1 14.22 4.18V4A2 2 0 0 0 12.22 2Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M15 12C15 13.6569 13.6569 15 12 15C10.3431 15 9 13.6569 9 12C9 10.3431 10.3431 9 12 9C13.6569 9 15 10.3431 15 12Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-stop" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M5 8C5 6.343 6.343 5 8 5H16C17.657 5 19 6.343 19 8V16C19 17.657 17.657 19 16 19H8C6.343 19 5 17.657 5 16V8Z" fill="currentColor"></path><path d="M5 8C5 6.343 6.343 5 8 5H16C17.657 5 19 6.343 19 8V16C19 17.657 17.657 19 16 19H8C6.343 19 5 17.657 5 16V8Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-send" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M21 3L2 10L10 13.5L13.5 21L21 3Z" fill="currentColor"></path><path d="M21 3L2 10L10 13.5L13.5 21L21 3Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M10 13.5L21 3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-thinking" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M12 2.5C8.41 2.5 5.5 5.41 5.5 9C5.5 11.3 6.7 13.3 8.5 14.5V16.5C8.5 17.05 8.95 17.5 9.5 17.5H14.5C15.05 17.5 15.5 17.05 15.5 16.5V14.5C17.3 13.3 18.5 11.3 18.5 9C18.5 5.41 15.59 2.5 12 2.5Z" fill="currentColor"></path><path d="M12 2.5C8.41 2.5 5.5 5.41 5.5 9C5.5 11.3 6.7 13.3 8.5 14.5V16.5C8.5 17.05 8.95 17.5 9.5 17.5H14.5C15.05 17.5 15.5 17.05 15.5 16.5V14.5C17.3 13.3 18.5 11.3 18.5 9C18.5 5.41 15.59 2.5 12 2.5Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M9.5 20.5H14.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-chevron" viewBox="0 0 24 24" fill="none"><path d="M6 9L12 15L18 9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-trash" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M5 6L6 19C6.08 20.1 7 21 8.1 21H15.9C17 21 17.92 20.1 18 19L19 6H5Z" fill="currentColor"></path><path d="M5 6L6 19C6.08 20.1 7 21 8.1 21H15.9C17 21 17.92 20.1 18 19L19 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M3 6H21" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M9 6V4.5C9 3.672 9.672 3 10.5 3H13.5C14.328 3 15 3.672 15 4.5V6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M10 10.5V16.5M14 10.5V16.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-warning" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M10.24 3.99L2.4 17.5C1.62 18.83 2.58 20.5 4.12 20.5H19.88C21.42 20.5 22.38 18.83 21.6 17.5L13.76 3.99C12.98 2.66 11.02 2.66 10.24 3.99Z" fill="currentColor"></path><path d="M10.24 3.99L2.4 17.5C1.62 18.83 2.58 20.5 4.12 20.5H19.88C21.42 20.5 22.38 18.83 21.6 17.5L13.76 3.99C12.98 2.66 11.02 2.66 10.24 3.99Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M12 9V13M12 16.5H12.01" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-error" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M22 12C22 17.5228 17.5228 22 12 22C6.47715 22 2 17.5228 2 12C2 6.47715 6.47715 2 12 2C17.5228 2 22 6.47715 22 12Z" fill="currentColor"></path><path d="M22 12C22 17.5228 17.5228 22 12 22C6.47715 22 2 17.5228 2 12C2 6.47715 6.47715 2 12 2C17.5228 2 22 6.47715 22 12Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M15 9L9 15M9 9L15 15" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol></svg>
@@ -1197,6 +1775,30 @@ main{flex:1;min-height:0;display:flex}.view{flex:1;min-height:0;display:flex;fle
       </div>
       <div class="state-card__row"><span id="state-label">Connecting&hellip;</span><span class="muted" id="state-detail"></span></div>
       <div class="st-progress" id="state-progress"><div class="st-progress__bar" id="state-bar" style="width:0%"></div></div>
+    </div>
+
+    <div class="st-card ctrl-card" id="model-manager-card">
+      <div class="ctrl-head">
+        <div>
+          <span class="card-title">Qwen4 Model Control</span>
+          <span class="st-badge" id="model-control-badge" data-state="stopped">Stopped</span>
+          <div class="muted small" id="model-control-detail">Choose a mode, then start the inference engine.</div>
+        </div>
+      </div>
+      <div class="model-control-row">
+        <label for="model-mode-select">Inference mode</label>
+        <select id="model-mode-select" class="st-model-sel" aria-label="Qwen4 inference mode">
+          <option value="resident">Resident · 2.65 bpw</option>
+          <option value="hybrid">Hybrid · 3.17 bpw</option>
+        </select>
+        <div class="ctrl-actions model-control-actions">
+          <button type="button" class="st-btn st-btn--primary" id="model-start-btn">Start Model</button>
+          <button type="button" class="st-btn st-btn--secondary" id="model-stop-btn">Stop Model</button>
+          <button type="button" class="st-btn st-btn--secondary" id="model-restart-btn">Restart</button>
+          <button type="button" class="st-btn st-btn--secondary" id="model-apply-btn">Apply Mode</button>
+        </div>
+      </div>
+      <div class="muted small" id="model-control-note">Stopping or switching mode cancels active inference requests. The Dashboard stays online.</div>
     </div>
 
     <div class="st-card ctrl-card" id="ctrl-card" hidden>
@@ -1304,8 +1906,8 @@ main{flex:1;min-height:0;display:flex}.view{flex:1;min-height:0;display:flex;fle
       <input class="st-slider" type="range" id="s-minp" min="0" max="0.3" step="0.01">
     </div>
     <div class="st-field">
-      <label class="st-label" for="s-max">Max tokens <output>empty = 65,536 (or the context left)</output></label>
-      <input class="st-input" id="s-max" type="number" min="1" step="1" placeholder="65,536">
+      <label class="st-label" for="s-max">Max tokens <output>empty = 131,072 (or the context left)</output></label>
+      <input class="st-input" id="s-max" type="number" min="1" step="1" placeholder="131,072">
     </div>
     <div class="st-field">
       <label class="st-label" for="s-seed">Seed <output>empty = random</output></label>
@@ -1398,6 +2000,88 @@ function facts(el, rows) {
     `<dt>${esc(k)}</dt><dd>${copy ? `<code>${esc(v)}</code><button class="st-btn st-btn--icon" data-copy="${esc(v)}" title="Copy" aria-label="Copy ${esc(k)}">${icon("copy")}</button>` : esc(v)}</dd>`).join("");
 }
 document.addEventListener("click", (e) => { const b = e.target.closest("[data-copy]"); if (b) copyText(b.dataset.copy, b); });
+
+// ---------------------------------------------------------------- Qwen4 lifecycle controls
+let modelControlBusy = false;
+let modelModeTouched = false;
+let selectedModelMode = "resident";
+const modelModeSelect = $("model-mode-select");
+if (modelModeSelect) {
+  modelModeSelect.onchange = async () => {
+    selectedModelMode = modelModeSelect.value;
+    modelModeTouched = true;
+    try {
+      const r = await fetch("/api/model/control", {method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({action: "select", mode: selectedModelMode})});
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok || !j.ok) toast("error", "Could not save mode", j.error || `HTTP ${r.status}`);
+    } catch (e) { toast("error", "Could not save mode", e.message || String(e)); }
+  };
+}
+function renderModelControl(m) {
+  if (!m) return;
+  const state = m.state || "stopped";
+  const active = state === "running";
+  const busy = modelControlBusy || ["starting", "stopping", "switching", "restarting"].includes(state);
+  const badge = $("model-control-badge");
+  if (badge) {
+    badge.dataset.state = state;
+    badge.textContent = ({running: "Running", stopped: "Stopped", starting: "Starting", stopping: "Stopping",
+      switching: "Switching", restarting: "Restarting", error: "Error", unavailable: "Unavailable"})[state] || state;
+  }
+  const detail = $("model-control-detail");
+  if (detail) {
+    const mode = m.mode ? (m.mode === "resident" ? "Resident · 2.65 bpw" : "Hybrid · 3.17 bpw") : "No active model";
+    const pid = m.server_pid ? ` · Server PID ${m.server_pid}` : "";
+    const reqs = Number(m.active_requests || 0);
+    detail.textContent = state === "error" ? (m.error || "Model operation failed") :
+      `${mode}${pid}${reqs ? ` · ${reqs} active request(s)` : ""}${m.api_ok ? " · API healthy" : active ? " · API not responding" : ""}`;
+  }
+  const note = $("model-control-note");
+  if (note) note.textContent = m.error ? `Last error: ${m.error}` :
+    "Stopping or switching mode cancels active inference requests. The Dashboard stays online.";
+  if (modelModeSelect && !modelModeTouched && document.activeElement !== modelModeSelect) {
+    const pref = m.selected_mode || m.mode || "resident";
+    modelModeSelect.value = pref;
+    selectedModelMode = pref;
+  }
+  if (modelModeSelect) modelModeSelect.disabled = busy;
+  $("model-start-btn").disabled = busy || active;
+  $("model-stop-btn").disabled = busy || (!active && state !== "starting" && !m.server_pid && !m.engine_pid);
+  $("model-restart-btn").disabled = busy || !active;
+  $("model-apply-btn").disabled = busy || !active || selectedModelMode === m.mode;
+}
+async function runModelControl(action) {
+  if (modelControlBusy) return;
+  const mode = modelModeSelect ? modelModeSelect.value : selectedModelMode;
+  const live = (window.__stats || {}).live || {};
+  const activeCount = Number(((window.__stats || {}).model_control || {}).active_requests || 0);
+  if (["stop", "restart", "switch"].includes(action) && (activeCount || live.state === "reading" || live.state === "generating" || (live.queued || 0) > 0)) {
+    const msg = action === "stop" ? "Stop Qwen4 and cancel all active requests?" :
+      action === "restart" ? "Restart Qwen4 and cancel all active requests?" : `Switch to ${mode} and cancel all active requests?`;
+    if (!confirm(msg)) return;
+  }
+  modelControlBusy = true;
+  renderModelControl({...((window.__stats || {}).model_control || {}), state: action === "switch" ? "switching" : action === "restart" ? "restarting" : action === "start" ? "starting" : "stopping"});
+  try {
+    const r = await fetch("/api/model/control", {method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({action, mode})});
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || !j.ok) throw new Error(j.error || `HTTP ${r.status}`);
+    toast("info", action === "stop" ? "Stopping Qwen4…" : action === "start" ? `Starting ${mode} mode…` :
+      action === "switch" ? `Switching to ${mode}…` : `Restarting ${mode}…`, "The Dashboard will remain available.", 7000);
+    if (typeof tick === "function") tick();
+  } catch (e) {
+    toast("error", "Model control failed", e.message || String(e), 6000);
+  } finally {
+    modelControlBusy = false;
+    if (window.__stats) renderModelControl(window.__stats.model_control);
+  }
+}
+$("model-start-btn").onclick = () => runModelControl("start");
+$("model-stop-btn").onclick = () => runModelControl("stop");
+$("model-restart-btn").onclick = () => runModelControl("restart");
+$("model-apply-btn").onclick = () => runModelControl("switch");
 
 // ---------------------------------------------------------------- model switch control
 let switchingTo = null;
@@ -1531,6 +2215,7 @@ if ($("hdr-ablit")) $("hdr-ablit").onclick = () => { const t = document.querySel
 // ---------------------------------------------------------------- render
 function render(d) {
   window.__stats = d;
+  renderModelControl(d.model_control || {});
   const L = d.live || {}, hw = d.hw || {}, up = d.upstream || {}, st = d.static || {}, h = d.history || {};
   const reqs = d.requests || [], last = reqs.find((r) => r.status === 200 && !r.aborted);
   if (st.host) $("host").textContent = st.host.toUpperCase();
@@ -1648,10 +2333,23 @@ function render(d) {
   }
 
   // header pill
+  const activeReading = (d.active_requests || []).filter(
+    r => r.state === "reading" && !r.cancel_requested
+  );
+  const activeReadDone = activeReading.reduce(
+    (sum, r) => sum + Number(r.read_done || 0), 0
+  );
+  const activeReadTotal = activeReading.reduce(
+    (sum, r) => sum + Number(r.read_total || 0), 0
+  );
+  const readingLabel = activeReading.length && activeReadTotal > 0
+    ? `Reading prompt · ${fmt(activeReadDone)} / ${fmt(activeReadTotal)} tokens · ${fmt(100 * activeReadDone / activeReadTotal, 1)}%`
+    : `Reading prompt · ${fmt(L.elapsed)}s`;
+
   if (switchingTo) setPill("queued", `Switching → ${switchingTo}…`);
   else if (!up.ok) setPill("error", "Model offline");
   else if (L.queued > 0) setPill("queued", `${L.queued} queued`);
-  else if (L.state === "reading") setPill("reading", `Reading prompt · ${fmt(L.elapsed)}s`);
+  else if (L.state === "reading") setPill("reading", readingLabel);
   else if (L.state === "generating") setPill("generating", `Generating · ${L.tok_s == null ? "…" : fmt(L.tok_s, 1) + " tok/s"}`);
   else setPill("idle", "Idle");
 
@@ -1664,7 +2362,22 @@ function render(d) {
   if (!up.ok) {
     label = "The engine is not answering"; detail = "starting (about 20 s), or stopped"; prog.dataset.tone = "danger"; busy = true;
   } else if (L.state === "reading") {
-    label = "Reading prompt"; detail = `${fmt(L.elapsed, 1)} s`; prog.dataset.tone = "info"; busy = true;
+    label = "Reading prompt";
+    const reading = (d.active_requests || []).filter(
+      r => r.state === "reading" && !r.cancel_requested
+    );
+    const readDone = reading.reduce((sum, r) => sum + Number(r.read_done || 0), 0);
+    const readTotal = reading.reduce((sum, r) => sum + Number(r.read_total || 0), 0);
+    prog.dataset.tone = "info";
+    if (reading.length && readTotal > 0) {
+      pct = Math.min(100, 100 * readDone / readTotal);
+      detail = `${fmt(readDone)} / ${fmt(readTotal)} tokens · ${fmt(pct, 1)}%` +
+        `${reading.length > 1 ? ` · ${reading.length} requests` : ""}` +
+        ` · ${fmt(L.elapsed, 1)} s`;
+    } else {
+      detail = `${fmt(L.elapsed, 1)} s`;
+      busy = true;
+    }
   } else if (L.state === "generating") {
     label = "Generating";
     detail = `${fmt(L.generated)}${L.max_tokens ? ` / ${fmt(L.max_tokens)}` : ""} tokens · ${L.tok_s == null ? "…" : fmt(L.tok_s, 1)} tok/s · ${fmt(L.elapsed)} s`;
@@ -1986,11 +2699,15 @@ function streamText(el, text) {
 // ---------------------------------------------------------------- Chat (from Strata, text only)
 // Qwen4-35B-A3B sampling card defaults: temperature 1.0, top-p 0.95, top-k 20, min-p 0; native thinking effort
 // levels are off | low | high | xhigh.
-const DEFAULTS = {thinking: "low", temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0, max: "", seed: "", show: true};
+const DEFAULTS = {thinking: "low", temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0, max: "131072", seed: "", show: true};
 let settings = {...DEFAULTS, ...store.get("sampling", {})};
+if (!settings.max || [16384, 65536].includes(Number(settings.max))) {
+  settings.max = "131072";
+  store.set("sampling", settings);
+}
 if (!settings.thinkingSet || !["off", "low", "high", "xhigh"].includes(settings.thinking)) settings.thinking = DEFAULTS.thinking;
-// Output limit when the field is empty: 65,536 (clamped to remaining context by the model server).
-const DEFAULT_MAX = 65536;
+// Output limit: 131,072 (clamped to remaining context by the model server).
+const DEFAULT_MAX = 131072;
 let messages = store.get("chat", []);
 let attachments = [];                 // {name, text}
 let busy = null;                      // {controller, msg}
@@ -2965,7 +3682,17 @@ let timer = null, failures = 0;
 function schedule(ms) { clearTimeout(timer); timer = setTimeout(tick, ms); }
 async function tick() {
   try {
-    const d = await (await fetch("/api/stats", {cache: "no-store"})).json();
+    const [statsResponse, requestsResponse] = await Promise.all([
+      fetch("/api/stats", {cache: "no-store"}),
+      fetch("/api/requests", {cache: "no-store"})
+    ]);
+    if (!statsResponse.ok) throw new Error("Stats unavailable");
+    const d = await statsResponse.json();
+    d.active_requests = [];
+    if (requestsResponse.ok) {
+      const active = await requestsResponse.json();
+      d.active_requests = active.requests || [];
+    }
     failures = 0;
     render(d);
     schedule(document.hidden ? 15000 : d.live && d.live.state !== "idle" ? 1000 : 2000);
@@ -3298,6 +4025,130 @@ tick();
   api.sync();
 })();
 </script>
+
+<div id="queue-scrim" hidden></div>
+<aside id="queue-drawer" hidden aria-label="Active requests">
+  <div class="queue-head">
+    <div><div class="card-title">Active requests</div><div class="muted small" id="queue-subtitle">Live request monitor</div></div>
+    <button type="button" class="st-btn st-btn--secondary" id="queue-close">Close</button>
+  </div>
+  <div class="queue-body" id="queue-list"><p class="muted small">Loading requests…</p></div>
+</aside>
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const drawer = $("queue-drawer"), scrim = $("queue-scrim");
+  const list = $("queue-list"), subtitle = $("queue-subtitle");
+  if (!drawer || !scrim || !list) return;
+
+  const esc = value => String(value ?? "").replace(/[&<>"']/g, c =>
+    ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+  const stateText = s => ({
+    waiting:"Waiting / starting",
+    reading:"Reading prompt",
+    starting:"Prompt read · starting generation",
+    generating:"Generating"
+  }[s] || s);
+
+  const open = () => {
+    drawer.hidden = false;
+    scrim.hidden = false;
+    refresh();
+  };
+  const close = () => {
+    drawer.hidden = true;
+    scrim.hidden = true;
+  };
+
+  const row = r => {
+    const progress = r.read_total > 0
+      ? Math.max(0, Math.min(100, 100 * r.read_done / r.read_total)) : 0;
+    const prompt = r.read_total > 0
+      ? `Prompt ${r.read_done.toLocaleString()} / ${r.read_total.toLocaleString()}`
+      : "Prompt progress unavailable";
+    const output = r.max_tokens != null
+      ? `${Number(r.generated || 0).toLocaleString()} / ${esc(r.max_tokens)} tokens (max)`
+      : `${Number(r.generated || 0).toLocaleString()} generated tokens`;
+    const cancel = r.cancel_requested
+      ? '<button class="st-btn st-btn--secondary" disabled>Cancel requested…</button>'
+      : `<button class="st-btn st-btn--danger" data-cancel="${r.rid}">Cancel request</button>`;
+    return `<article class="queue-item">
+      <div class="queue-item__top">
+        <span class="queue-state" data-state="${esc(r.state)}">${esc(stateText(r.state))}</span>
+        <span class="muted small">${Number(r.elapsed || 0).toFixed(1)}s elapsed</span>
+      </div>
+      <div class="queue-item__path">${esc(r.method || "POST")} ${esc(r.path)}</div>
+      ${r.read_total > 0 ? `<div class="queue-item__progress"><span style="width:${progress}%"></span></div>` : ""}
+      <div class="queue-item__meta">
+        <span><b>Prompt:</b> ${esc(prompt)}</span>
+        <span><b>Generated:</b> ${output}</span>
+      </div>
+      <div class="queue-item__actions">${cancel}</div>
+    </article>`;
+  };
+
+  async function refresh() {
+    try {
+      const response = await fetch("/api/requests", {cache:"no-store"});
+      if (!response.ok) throw new Error("Request list unavailable");
+      const data = await response.json();
+      const requests = (data.requests || []).filter(r => !r.cancel_requested);
+      subtitle.textContent = `${requests.length} active request${requests.length === 1 ? "" : "s"}`;
+      const openButton = $("queue-open");
+      if (openButton) openButton.textContent = `Requests (${requests.length})`;
+      list.innerHTML = requests.length
+        ? requests.map(row).join("")
+        : '<p class="muted small">No active requests.</p>';
+    } catch (e) {
+      list.innerHTML = '<p class="muted small">Could not load active requests.</p>';
+    }
+  }
+
+  async function cancel(rid, button) {
+    button.disabled = true;
+    button.textContent = "Cancelling…";
+    try {
+      const response = await fetch("/api/cancel", {
+        method:"POST",
+        headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({rid:Number(rid)})
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || "Cancel request failed");
+      button.textContent = "Cancel requested…";
+    } catch (e) {
+      button.disabled = false;
+      button.textContent = "Retry cancel";
+      button.title = e.message;
+    }
+    refresh();
+  }
+
+  const rowContainer = $("state-detail")?.parentElement;
+  if (rowContainer && !$("queue-open")) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.id = "queue-open";
+    button.className = "st-btn st-btn--secondary";
+    button.textContent = "Requests (0)";
+    button.addEventListener("click", open);
+    rowContainer.appendChild(button);
+  }
+
+  $("queue-close")?.addEventListener("click", close);
+  scrim.addEventListener("click", close);
+  list.addEventListener("click", event => {
+    const button = event.target.closest("[data-cancel]");
+    if (button) cancel(button.dataset.cancel, button);
+  });
+
+  setInterval(() => {
+    const monitor = $("view-monitor");
+    if (!drawer.hidden || (monitor && !monitor.hidden)) refresh();
+  }, 1500);
+})();
+</script>
+
 </body>
 </html>"""
 
@@ -3432,7 +4283,7 @@ PAGE_ETAG = '"%s"' % hashlib.sha1(PAGE_BYTES).hexdigest()[:16]
 # ---------------------------------------------------------------- main
 
 def main():
-    global ARGS
+    global ARGS, MODEL_MANAGER
     here = os.path.dirname(os.path.abspath(__file__))
     p = argparse.ArgumentParser(description="Live monitor + chat + stats proxy for Qwen4-35B-A3B on PS5 (qwen4_server)")
     p.add_argument("--listen-host", default="0.0.0.0")
@@ -3445,8 +4296,32 @@ def main():
     p.add_argument("--model", help="Model checkpoint folder, to show its name and size")
     p.add_argument("--table", help="n-gram (PLE) table folder, to show its size")
     p.add_argument("--mtp", type=int, help="MTP speculative tokens, to show in About")
+    # Lifecycle manager defaults match the Qwen4 PS5 resident/hybrid recipes.
+    p.add_argument("--server-script", default=os.path.join(here, "qwen4_server.py"))
+    p.add_argument("--model-dir", default="/home/steam/ps5lm/qwen4")
+    p.add_argument("--pack-dir", default="/home/steam/ps5lm/qwen4")
+    p.add_argument("--engine-bin", default="/home/steam/ps5lm/build-qwen4/qwen4_flash_decode")
+    p.add_argument("--shaders-dir", default="/home/steam/ps5lm/build-qwen4/shaders")
+    p.add_argument("--vk-icd", default="/home/steam/ps5lm/mesa-ps5lm/radeon_icd.json")
+    p.add_argument("--max-ctx", type=int, default=0)
+    p.add_argument("--mtp-k", type=int, default=3)
+    p.add_argument("--kv-bits", type=int, default=4)
+    p.add_argument("--kv-store", default="/home/steam/ps5lm/qwen4/sessions")
+    p.add_argument("--kv-store-gb", type=int, default=16)
+    p.add_argument("--vision", default="auto")
+    p.add_argument("--ablit", default="auto")
+    p.add_argument("--start-timeout", type=int, default=180)
+    p.add_argument("--model-pid-file", default="/home/steam/ps5lm/qwen4/qwen4_server.pid")
+    p.add_argument("--model-log-dir", default="/home/steam/ps5lm/qwen4")
+    p.add_argument("--model-settings-file", default="/home/steam/ps5lm/qwen4/dashboard_model_settings.json")
     ARGS = p.parse_args()
+    ARGS.server_script = os.path.realpath(ARGS.server_script)
+    ARGS.model_dir = os.path.realpath(ARGS.model_dir)
+    ARGS.pack_dir = os.path.realpath(ARGS.pack_dir)
+    ARGS.engine_bin = os.path.realpath(ARGS.engine_bin)
+    ARGS.shaders_dir = os.path.realpath(ARGS.shaders_dir)
     ARGS.upstream_parsed = urlparse(ARGS.upstream)
+    MODEL_MANAGER = Qwen4ModelManager()
     load_history()
     load_static()
     threading.Thread(target=sampler, daemon=True).start()

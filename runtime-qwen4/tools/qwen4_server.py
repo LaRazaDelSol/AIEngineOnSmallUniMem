@@ -61,7 +61,7 @@ class Engine:
                "--prefix", a.pack, "--max-ctx", str(a.max_ctx)]
         if a.engine_args:
             cmd += a.engine_args.split()
-        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1, start_new_session=True)
         ready = self.p.stdout.readline().split()
         if not ready or ready[0] != "READY":
             raise RuntimeError(f"engine failed to start: {ready}")
@@ -192,45 +192,90 @@ class Engine:
                     os.unlink(req["vis_path"])
                 except OSError:
                     pass
+
         self._slot_seq = [[] for _ in range(max(1, self.max_batch))]
         self._active_batch = 1
         m0 = self._slot_meta[0]
-        m0.update({"active": True, "pos": len(req["ids"]), "prompt": len(req["ids"]), "gen": 0, "last_used": time.time()})
+        m0.update({
+            "active": True,
+            "pos": len(req["ids"]),
+            "prompt": len(req["ids"]),
+            "gen": 0,
+            "last_used": time.time()
+        })
         self._live_prompt_ids = None
-        self._send("G " + self._fmt_params(req["ids"], req["max_new"], req["sp"]))
-        sent_cancel = False
+
+        cancel_sent = threading.Event()
+        reader_done = threading.Event()
+        cancel_lock = threading.Lock()
+
+        def watch_cancel():
+            while not reader_done.wait(0.02):
+                if not req["cancelled"]():
+                    continue
+
+                with cancel_lock:
+                    if reader_done.is_set():
+                        return
+                    if not cancel_sent.is_set():
+                        try:
+                            self._send("X")
+                            cancel_sent.set()
+                        except (BrokenPipeError, OSError):
+                            return
+                return
+
+        self._send("G " + self._fmt_params(
+            req["ids"], req["max_new"], req["sp"]
+        ))
+
+        cancel_thread = threading.Thread(
+            target=watch_cancel,
+            name="qwen4-single-cancel",
+            daemon=True
+        )
+        cancel_thread.start()
+
         try:
             while True:
                 parts = self.p.stdout.readline().split()
+
                 if not parts:
                     req["q"].put(("E", "engine exited"))
                     return
+
                 if parts[0] == "T":
-                    if req["cancelled"]() and not sent_cancel:
-                        self._send("X")
-                        sent_cancel = True
                     m0["gen"] += 1
                     m0["pos"] += 1
                     req["q"].put(("T", int(parts[1])))
+
                 elif parts[0] == "P":
-                    if req["cancelled"]() and not sent_cancel:
-                        self._send("X")
-                        sent_cancel = True
                     if len(parts) >= 3:
                         req["q"].put(("P", int(parts[1]), int(parts[2])))
+
                 elif parts[0] == "D":
+                    with cancel_lock:
+                        reader_done.set()
+
                     st = dict(kv.split("=", 1) for kv in parts[1:])
                     self._record_done(st)
-                    if not sent_cancel and st.get("reason") in ("stop", "length"):
+
+                    if not cancel_sent.is_set() and st.get("reason") in ("stop", "length"):
                         self._live_prompt_ids = array.array("i", req["ids"])
+
                     m0["reused"] = int(st.get("reused", 0))
                     m0["tps"] = float(st.get("tps", 0))
                     req["q"].put(("D", st))
                     return
+
         finally:
+            reader_done.set()
+            cancel_thread.join(timeout=0.2)
+
             m0["active"] = False
             m0["last_used"] = time.time()
             self._active_batch = 0
+
             for i in range(self.max_batch):
                 self._slot_seq[i] = []
 
@@ -466,14 +511,45 @@ class Engine:
             self.lock.release()
 
     def close(self):
+        """Request a graceful engine shutdown, then clean up only its isolated process group."""
         with self._cond:
             self._closing = True
             self._cond.notify_all()
         try:
             self._send("Q")
-            self.p.wait(timeout=5)
-        except Exception:
-            self.p.kill()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+        try:
+            self.p.wait(timeout=8)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        # Engine was launched with start_new_session=True, so this process group
+        # contains only sudo + this Qwen4 engine, never the dashboard or shell.
+        try:
+            os.killpg(self.p.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            # The engine itself is started through sudo and may have root credentials.
+            subprocess.run(["sudo", "-n", "/bin/kill", "-TERM", "--", f"-{self.p.pid}"],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
+        try:
+            self.p.wait(timeout=3)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(self.p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            subprocess.run(["sudo", "-n", "/bin/kill", "-KILL", "--", f"-{self.p.pid}"],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4)
+        try:
+            self.p.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 class ChatTemplate:

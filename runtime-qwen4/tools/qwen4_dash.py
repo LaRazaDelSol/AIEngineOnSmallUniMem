@@ -501,6 +501,36 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/stats":
             LAST_VIEW[0] = time.time()
             return self._send(200, json.dumps(stats(), separators=(",", ":")), "application/json")
+        if path == "/api/requests":
+            now = time.perf_counter()
+            with LOCK:
+                items = []
+                for rid, v in INFLIGHT.items():
+                    first = v.get("first")
+                    done = int(v.get("read_done", 0) or 0)
+                    total = int(v.get("read_total", 0) or 0)
+                    if first is not None:
+                        state = "generating"
+                    elif total > 0 and done < total:
+                        state = "reading"
+                    elif total > 0:
+                        state = "starting"
+                    else:
+                        state = "waiting"
+                    items.append({
+                        "rid": rid,
+                        "path": v.get("path", ""),
+                        "elapsed": round(now - v["t0"], 1),
+                        "state": state,
+                        "read_done": done,
+                        "read_total": total,
+                        "generated": int(v.get("events", 0) or 0),
+                        "max_tokens": v.get("max_tokens"),
+                        "cancel_requested": bool(v.get("cancel_requested")),
+                    })
+            items.sort(key=lambda x: x["rid"])
+            LAST_VIEW[0] = time.time()
+            return self._send(200, json.dumps({"requests": items}, separators=(",", ":")), "application/json")
         if path == "/licenses":
             return self._send(200, LICENSES, "text/plain; charset=utf-8", "max-age=86400")
         if path == "/favicon.ico":
@@ -508,6 +538,39 @@ class Handler(BaseHTTPRequestHandler):
         return self.proxy()
 
     def do_POST(self):
+        path = self.path.split("?", 1)[0]
+        if path == "/api/cancel":
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length < 1 or length > 4096:
+                    raise ValueError("invalid request size")
+                payload = json.loads(self.rfile.read(length))
+                rid = payload.get("rid") if isinstance(payload, dict) else None
+                if isinstance(rid, bool) or not isinstance(rid, int):
+                    raise ValueError("rid must be an integer")
+            except Exception as e:
+                return self._send(400, json.dumps({"ok": False, "error": str(e)}), "application/json")
+
+            with LOCK:
+                live = INFLIGHT.get(rid)
+                if live is None:
+                    return self._send(404, json.dumps({"ok": False, "error": "Request is no longer active"}), "application/json")
+                live["cancel_requested"] = True
+                conn = live.get("conn")
+
+            if conn is not None:
+                try:
+                    sock = conn.sock
+                    if sock is not None:
+                        try:
+                            sock.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+                    conn.close()
+                except Exception:
+                    pass
+
+            return self._send(200, json.dumps({"ok": True, "requested": True, "rid": rid}), "application/json")
         return self.proxy()
 
     def do_OPTIONS(self):
@@ -523,8 +586,20 @@ class Handler(BaseHTTPRequestHandler):
                 if isinstance(req, dict):
                     stream = bool(req.get("stream"))
                     max_tokens = req.get("max_tokens") or req.get("max_completion_tokens") or req.get("max_output_tokens")
-                    changed = self.path.startswith(("/v1/chat/completions", "/v1/responses", "/v1/messages")) \
-                        and normalize_effort(req)
+                    tracked_path = self.path.startswith(("/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages"))
+                    if tracked_path and not max_tokens:
+                        max_tokens = 131072
+                        if self.path.startswith(("/v1/chat/completions", "/v1/completions")):
+                            req["max_tokens"] = max_tokens
+                        elif self.path.startswith("/v1/responses"):
+                            req["max_output_tokens"] = max_tokens
+                        elif self.path.startswith("/v1/messages"):
+                            req["max_tokens"] = max_tokens
+                        changed = True
+                    else:
+                        changed = False
+                    changed = (self.path.startswith(("/v1/chat/completions", "/v1/responses", "/v1/messages"))
+                               and normalize_effort(req)) or changed
                     # ask for token usage in streams so stats work; harmless to clients
                     if stream and self.path.startswith("/v1/chat/completions") and "stream_options" not in req:
                         req["stream_options"] = {"include_usage": True}
@@ -540,13 +615,25 @@ class Handler(BaseHTTPRequestHandler):
         tracked = self.command == "POST" and self.path.startswith(TRACKED_PATHS)
         rid = next(IDS)
         t0 = time.perf_counter()
-        live = {"t0": t0, "first": None, "events": 0, "max_tokens": max_tokens}
+        live = {
+            "t0": t0, "first": None, "events": 0, "max_tokens": max_tokens,
+            "path": self.path.split("?", 1)[0],
+            "read_done": 0, "read_total": 0,
+            "cancel_requested": False, "conn": None,
+        }
         if tracked:
             with LOCK:
                 INFLIGHT[rid] = live
         status, info, aborted = 502, {}, False
         try:
             conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=ARGS.timeout)
+            if tracked:
+                with LOCK:
+                    live["conn"] = conn
+                    cancel_now = live["cancel_requested"]
+                if cancel_now:
+                    aborted = True
+                    raise ConnectionAbortedError("request cancellation requested")
             conn.request(self.command, self.path, body=body, headers=headers)
             resp = conn.getresponse()
             status = resp.status
@@ -578,6 +665,16 @@ class Handler(BaseHTTPRequestHandler):
                 while b"\n" in buf:
                     line, buf = buf.split(b"\n", 1)
                     line = line.strip()
+                    if line.startswith(b": prefill "):
+                        try:
+                            m = re.match(rb": prefill\s+(\d+)/(\d+)", line)
+                            if m:
+                                with LOCK:
+                                    live["read_done"] = int(m.group(1))
+                                    live["read_total"] = int(m.group(2))
+                        except Exception:
+                            pass
+                        continue
                     if not line.startswith(b"data:"):
                         continue
                     data = line[5:].strip()
@@ -589,9 +686,10 @@ class Handler(BaseHTTPRequestHandler):
                         continue
                     merge_usage(info, obj)
                     if is_token_event(obj, data):
-                        live["events"] += 1
-                        if live["first"] is None:
-                            live["first"] = time.perf_counter()
+                        with LOCK:
+                            live["events"] += 1
+                            if live["first"] is None:
+                                live["first"] = time.perf_counter()
             if tracked and whole:
                 try:
                     merge_usage(info, json.loads(b"".join(whole)))
@@ -599,7 +697,8 @@ class Handler(BaseHTTPRequestHandler):
                     pass
             conn.close()
         except Exception as e:
-            if status == 502:
+            cancelled = tracked and bool(live.get("cancel_requested"))
+            if status == 502 and not cancelled:
                 try:
                     self._send(502, json.dumps({"error": f"dash: the PS5 engine server is unreachable: {e}"}), "application/json")
                 except Exception:
@@ -1112,6 +1211,28 @@ main{flex:1;min-height:0;display:flex}.view{flex:1;min-height:0;display:flex;fle
 @media (max-width:640px){.st-model-sel{display:none}.batch-grid{grid-template-columns:1fr}}
 </style>
 <script>try{const v=localStorage.getItem("q4dash.theme");document.documentElement.dataset.theme=(v&&JSON.parse(v))||(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+
+<style>
+#queue-open{margin-left:auto;white-space:nowrap}
+#queue-scrim{position:fixed;inset:0;background:rgba(0,0,0,.48);z-index:59}
+#queue-drawer{position:fixed;z-index:60;top:0;right:0;bottom:0;width:440px;max-width:100vw;background:var(--st-surface);border-left:1px solid var(--st-line);box-shadow:var(--st-sh-pop);display:flex;flex-direction:column}
+#queue-drawer[hidden],#queue-scrim[hidden]{display:none}
+.queue-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:18px 20px;border-bottom:1px solid var(--st-line)}
+.queue-body{padding:14px;overflow:auto;display:flex;flex-direction:column;gap:10px}
+.queue-item{border:1px solid var(--st-line);border-radius:12px;padding:13px;display:flex;flex-direction:column;gap:8px;min-width:0}
+.queue-item__top{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.queue-item__path{font:12px/1.5 monospace;overflow-wrap:anywhere;color:var(--st-ink-muted)}
+.queue-item__meta{font-size:12px;color:var(--st-ink-muted);display:flex;gap:12px;flex-wrap:wrap}
+.queue-item__progress{height:5px;background:var(--st-line);border-radius:8px;overflow:hidden}
+.queue-item__progress>span{display:block;height:100%;background:var(--st-accent)}
+.queue-item__actions{display:flex;justify-content:flex-end}
+.queue-state{font-size:12px;font-weight:650}
+.queue-state[data-state="generating"]{color:var(--st-accent)}
+.queue-state[data-state="reading"]{color:var(--st-info)}
+.queue-state[data-state="waiting"],.queue-state[data-state="starting"]{color:var(--st-warn)}
+@media(max-width:600px){#queue-drawer{width:100vw}}
+</style>
+
 </head>
 <body>
 <svg xmlns="http://www.w3.org/2000/svg" style="display:none"><symbol id="i-chat" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M21 11.5C21 16.194 16.971 20 12 20C10.8 20 9.65 19.78 8.6 19.37L4 20.5L5.2 16.8C3.83 15.34 3 13.5 3 11.5C3 6.806 7.029 3 12 3C16.971 3 21 6.806 21 11.5Z" fill="currentColor"></path><path d="M21 11.5C21 16.194 16.971 20 12 20C10.8 20 9.65 19.78 8.6 19.37L4 20.5L5.2 16.8C3.83 15.34 3 13.5 3 11.5C3 6.806 7.029 3 12 3C16.971 3 21 6.806 21 11.5Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M8 11.5H8.01M12 11.5H12.01M16 11.5H16.01" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-activity" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M2 12C2 7.286 2 4.929 3.464 3.464C4.929 2 7.286 2 12 2C16.714 2 19.071 2 20.536 3.464C22 4.929 22 7.286 22 12C22 16.714 22 19.071 20.536 20.536C19.071 22 16.714 22 12 22C7.286 22 4.929 22 3.464 20.536C2 19.071 2 16.714 2 12Z" fill="currentColor"></path><path d="M2 12C2 7.286 2 4.929 3.464 3.464C4.929 2 7.286 2 12 2C16.714 2 19.071 2 20.536 3.464C22 4.929 22 7.286 22 12C22 16.714 22 19.071 20.536 20.536C19.071 22 16.714 22 12 22C7.286 22 4.929 22 3.464 20.536C2 19.071 2 16.714 2 12Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M6 12.5H8.5L10.5 8L13.5 16L15.5 11.5H18" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-info" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M22 12C22 17.5228 17.5228 22 12 22C6.47715 22 2 17.5228 2 12C2 6.47715 6.47715 2 12 2C17.5228 2 22 6.47715 22 12Z" fill="currentColor"></path><path d="M22 12C22 17.5228 17.5228 22 12 22C6.47715 22 2 17.5228 2 12C2 6.47715 6.47715 2 12 2C17.5228 2 22 6.47715 22 12Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M12 11V16.5M12 7.5H12.01" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-gauge" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M2 15C2 9.477 6.477 5 12 5C17.523 5 22 9.477 22 15C22 16.5 21.7 17.8 21.1 19H2.9C2.3 17.8 2 16.5 2 15Z" fill="currentColor"></path><path d="M2 15C2 9.477 6.477 5 12 5C17.523 5 22 9.477 22 15C22 16.5 21.7 17.8 21.1 19H2.9C2.3 17.8 2 16.5 2 15Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M12 15L16 10.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M13 15C13 15.552 12.552 16 12 16C11.448 16 11 15.552 11 15C11 14.448 11.448 14 12 14C12.552 14 13 14.448 13 15Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-gpu" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M2 7.5C2 6.12 3.12 5 4.5 5H19.5C20.88 5 22 6.12 22 7.5V15.5C22 16.88 20.88 18 19.5 18H4.5C3.12 18 2 16.88 2 15.5V7.5Z" fill="currentColor"></path><path d="M2 7.5C2 6.12 3.12 5 4.5 5H19.5C20.88 5 22 6.12 22 7.5V15.5C22 16.88 20.88 18 19.5 18H4.5C3.12 18 2 16.88 2 15.5V7.5Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M12.5 11.5C12.5 13.433 10.933 15 9 15C7.067 15 5.5 13.433 5.5 11.5C5.5 9.567 7.067 8 9 8C10.933 8 12.5 9.567 12.5 11.5Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M16 9V14M19 9V14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M6 18V20.5M10 18V20.5M14 18V20.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-layers" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M12 3L22 8L12 13L2 8L12 3Z" fill="currentColor"></path><path d="M12 3L22 8L12 13L2 8L12 3Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M2 12L12 17L22 12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M2 16L12 21L22 16" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-thermometer" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M14 14.76V5C14 3.895 13.105 3 12 3C10.895 3 10 3.895 10 5V14.76C8.8 15.45 8 16.73 8 18.2C8 20.4 9.8 22 12 22C14.2 22 16 20.4 16 18.2C16 16.73 15.2 15.45 14 14.76Z" fill="currentColor"></path><path d="M14 14.76V5C14 3.895 13.105 3 12 3C10.895 3 10 3.895 10 5V14.76C8.8 15.45 8 16.73 8 18.2C8 20.4 9.8 22 12 22C14.2 22 16 20.4 16 18.2C16 16.73 15.2 15.45 14 14.76Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M12 17.5V9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-bolt" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M13 2L4 14H11L10 22L20 9.5H13L13 2Z" fill="currentColor"></path><path d="M13 2L4 14H11L10 22L20 9.5H13L13 2Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-memory" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M2 8C2 6.895 2.895 6 4 6H20C21.105 6 22 6.895 22 8V15H2V8Z" fill="currentColor"></path><path d="M2 8C2 6.895 2.895 6 4 6H20C21.105 6 22 6.895 22 8V15H2V8Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M6 9.5V11.5M10 9.5V11.5M14 9.5V11.5M18 9.5V11.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M4 15V18M8 15V18M12 15V18M16 15V18M20 15V18" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-cpu" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M6 9C6 7.343 7.343 6 9 6H15C16.657 6 18 7.343 18 9V15C18 16.657 16.657 18 15 18H9C7.343 18 6 16.657 6 15V9Z" fill="currentColor"></path><path d="M6 9C6 7.343 7.343 6 9 6H15C16.657 6 18 7.343 18 9V15C18 16.657 16.657 18 15 18H9C7.343 18 6 16.657 6 15V9Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M10 11C10 10.448 10.448 10 11 10H13C13.552 10 14 10.448 14 11V13C14 13.552 13.552 14 13 14H11C10.448 14 10 13.552 10 13V11Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M9.5 2.5V6M14.5 2.5V6M9.5 18V21.5M14.5 18V21.5M2.5 9.5H6M2.5 14.5H6M18 9.5H21.5M18 14.5H21.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-disk" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M2 9C2 7.343 3.343 6 5 6H19C20.657 6 22 7.343 22 9V15C22 16.657 20.657 18 19 18H5C3.343 18 2 16.657 2 15V9Z" fill="currentColor"></path><path d="M2 9C2 7.343 3.343 6 5 6H19C20.657 6 22 7.343 22 9V15C22 16.657 20.657 18 19 18H5C3.343 18 2 16.657 2 15V9Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M6 12H12.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M17.5 12H17.51" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-copy" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M8 10C8 8.895 8.895 8 10 8H18C19.105 8 20 8.895 20 10V18C20 19.105 19.105 20 18 20H10C8.895 20 8 19.105 8 18V10Z" fill="currentColor"></path><path d="M8 10C8 8.895 8.895 8 10 8H18C19.105 8 20 8.895 20 10V18C20 19.105 19.105 20 18 20H10C8.895 20 8 19.105 8 18V10Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M16 8V6C16 4.895 15.105 4 14 4H6C4.895 4 4 4.895 4 6V14C4 15.105 4.895 16 6 16H8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-check" viewBox="0 0 24 24" fill="none"><path d="M4.5 12.5L9.5 17.5L19.5 6.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-sun" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M16 12C16 14.209 14.209 16 12 16C9.791 16 8 14.209 8 12C8 9.791 9.791 8 12 8C14.209 8 16 9.791 16 12Z" fill="currentColor"></path><path d="M16 12C16 14.209 14.209 16 12 16C9.791 16 8 14.209 8 12C8 9.791 9.791 8 12 8C14.209 8 16 9.791 16 12Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M12 2V4M12 20V22M4.93 4.93L6.34 6.34M17.66 17.66L19.07 19.07M2 12H4M20 12H22M4.93 19.07L6.34 17.66M17.66 6.34L19.07 4.93" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-moon" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M21 12.79A9 9 0 1 1 11.21 3A7 7 0 0 0 21 12.79Z" fill="currentColor"></path><path d="M21 12.79A9 9 0 1 1 11.21 3A7 7 0 0 0 21 12.79Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-attach" viewBox="0 0 24 24" fill="none"><path d="M21.44 11.05L12.25 20.24A6 6 0 0 1 3.76 11.75L12.33 3.18A4 4 0 1 1 18 8.84L9.41 17.41A2 2 0 0 1 6.58 14.58L15.07 6.1" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-new-chat" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M21 11.5C21 16.194 16.971 20 12 20C10.8 20 9.65 19.78 8.6 19.37L4 20.5L5.2 16.8C3.83 15.34 3 13.5 3 11.5C3 6.806 7.029 3 12 3C16.971 3 21 6.806 21 11.5Z" fill="currentColor"></path><path d="M21 11.5C21 16.194 16.971 20 12 20C10.8 20 9.65 19.78 8.6 19.37L4 20.5L5.2 16.8C3.83 15.34 3 13.5 3 11.5C3 6.806 7.029 3 12 3C16.971 3 21 6.806 21 11.5Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M12 8.5V14.5M9 11.5H15" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-download" viewBox="0 0 24 24" fill="none"><path d="M4 15V17C4 18.657 5.343 20 7 20H17C18.657 20 20 18.657 20 17V15" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M12 4V14M12 14L8 10M12 14L16 10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-settings" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M12.22 2H11.78A2 2 0 0 0 9.78 4V4.18A2 2 0 0 1 8.78 5.91L8.35 6.16A2 2 0 0 1 6.35 6.16L6.2 6.08A2 2 0 0 0 3.47 6.81L3.25 7.19A2 2 0 0 0 3.98 9.92L4.13 10.02A2 2 0 0 1 5.13 11.74V12.25A2 2 0 0 1 4.13 13.99L3.98 14.08A2 2 0 0 0 3.25 16.81L3.47 17.19A2 2 0 0 0 6.2 17.92L6.35 17.84A2 2 0 0 1 8.35 17.84L8.78 18.09A2 2 0 0 1 9.78 19.82V20A2 2 0 0 0 11.78 22H12.22A2 2 0 0 0 14.22 20V19.82A2 2 0 0 1 15.22 18.09L15.65 17.84A2 2 0 0 1 17.65 17.84L17.8 17.92A2 2 0 0 0 20.53 17.19L20.75 16.8A2 2 0 0 0 20.02 14.07L19.87 13.99A2 2 0 0 1 18.87 12.25V11.75A2 2 0 0 1 19.87 10.01L20.02 9.92A2 2 0 0 0 20.75 7.19L20.53 6.81A2 2 0 0 0 17.8 6.08L17.65 6.16A2 2 0 0 1 15.65 6.16L15.22 5.91A2 2 0 0 1 14.22 4.18V4A2 2 0 0 0 12.22 2Z" fill="currentColor"></path><path d="M12.22 2H11.78A2 2 0 0 0 9.78 4V4.18A2 2 0 0 1 8.78 5.91L8.35 6.16A2 2 0 0 1 6.35 6.16L6.2 6.08A2 2 0 0 0 3.47 6.81L3.25 7.19A2 2 0 0 0 3.98 9.92L4.13 10.02A2 2 0 0 1 5.13 11.74V12.25A2 2 0 0 1 4.13 13.99L3.98 14.08A2 2 0 0 0 3.25 16.81L3.47 17.19A2 2 0 0 0 6.2 17.92L6.35 17.84A2 2 0 0 1 8.35 17.84L8.78 18.09A2 2 0 0 1 9.78 19.82V20A2 2 0 0 0 11.78 22H12.22A2 2 0 0 0 14.22 20V19.82A2 2 0 0 1 15.22 18.09L15.65 17.84A2 2 0 0 1 17.65 17.84L17.8 17.92A2 2 0 0 0 20.53 17.19L20.75 16.8A2 2 0 0 0 20.02 14.07L19.87 13.99A2 2 0 0 1 18.87 12.25V11.75A2 2 0 0 1 19.87 10.01L20.02 9.92A2 2 0 0 0 20.75 7.19L20.53 6.81A2 2 0 0 0 17.8 6.08L17.65 6.16A2 2 0 0 1 15.65 6.16L15.22 5.91A2 2 0 0 1 14.22 4.18V4A2 2 0 0 0 12.22 2Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M15 12C15 13.6569 13.6569 15 12 15C10.3431 15 9 13.6569 9 12C9 10.3431 10.3431 9 12 9C13.6569 9 15 10.3431 15 12Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-stop" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M5 8C5 6.343 6.343 5 8 5H16C17.657 5 19 6.343 19 8V16C19 17.657 17.657 19 16 19H8C6.343 19 5 17.657 5 16V8Z" fill="currentColor"></path><path d="M5 8C5 6.343 6.343 5 8 5H16C17.657 5 19 6.343 19 8V16C19 17.657 17.657 19 16 19H8C6.343 19 5 17.657 5 16V8Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-send" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M21 3L2 10L10 13.5L13.5 21L21 3Z" fill="currentColor"></path><path d="M21 3L2 10L10 13.5L13.5 21L21 3Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M10 13.5L21 3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-thinking" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M12 2.5C8.41 2.5 5.5 5.41 5.5 9C5.5 11.3 6.7 13.3 8.5 14.5V16.5C8.5 17.05 8.95 17.5 9.5 17.5H14.5C15.05 17.5 15.5 17.05 15.5 16.5V14.5C17.3 13.3 18.5 11.3 18.5 9C18.5 5.41 15.59 2.5 12 2.5Z" fill="currentColor"></path><path d="M12 2.5C8.41 2.5 5.5 5.41 5.5 9C5.5 11.3 6.7 13.3 8.5 14.5V16.5C8.5 17.05 8.95 17.5 9.5 17.5H14.5C15.05 17.5 15.5 17.05 15.5 16.5V14.5C17.3 13.3 18.5 11.3 18.5 9C18.5 5.41 15.59 2.5 12 2.5Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M9.5 20.5H14.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-chevron" viewBox="0 0 24 24" fill="none"><path d="M6 9L12 15L18 9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-trash" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M5 6L6 19C6.08 20.1 7 21 8.1 21H15.9C17 21 17.92 20.1 18 19L19 6H5Z" fill="currentColor"></path><path d="M5 6L6 19C6.08 20.1 7 21 8.1 21H15.9C17 21 17.92 20.1 18 19L19 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M3 6H21" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M9 6V4.5C9 3.672 9.672 3 10.5 3H13.5C14.328 3 15 3.672 15 4.5V6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M10 10.5V16.5M14 10.5V16.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-warning" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M10.24 3.99L2.4 17.5C1.62 18.83 2.58 20.5 4.12 20.5H19.88C21.42 20.5 22.38 18.83 21.6 17.5L13.76 3.99C12.98 2.66 11.02 2.66 10.24 3.99Z" fill="currentColor"></path><path d="M10.24 3.99L2.4 17.5C1.62 18.83 2.58 20.5 4.12 20.5H19.88C21.42 20.5 22.38 18.83 21.6 17.5L13.76 3.99C12.98 2.66 11.02 2.66 10.24 3.99Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M12 9V13M12 16.5H12.01" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol><symbol id="i-error" viewBox="0 0 24 24" fill="none"><path opacity="0.12" d="M22 12C22 17.5228 17.5228 22 12 22C6.47715 22 2 17.5228 2 12C2 6.47715 6.47715 2 12 2C17.5228 2 22 6.47715 22 12Z" fill="currentColor"></path><path d="M22 12C22 17.5228 17.5228 22 12 22C6.47715 22 2 17.5228 2 12C2 6.47715 6.47715 2 12 2C17.5228 2 22 6.47715 22 12Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M15 9L9 15M9 9L15 15" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></symbol></svg>
@@ -1304,8 +1425,8 @@ main{flex:1;min-height:0;display:flex}.view{flex:1;min-height:0;display:flex;fle
       <input class="st-slider" type="range" id="s-minp" min="0" max="0.3" step="0.01">
     </div>
     <div class="st-field">
-      <label class="st-label" for="s-max">Max tokens <output>empty = 65,536 (or the context left)</output></label>
-      <input class="st-input" id="s-max" type="number" min="1" step="1" placeholder="65,536">
+      <label class="st-label" for="s-max">Max tokens <output>empty = 131,072 (or the context left)</output></label>
+      <input class="st-input" id="s-max" type="number" min="1" step="1" placeholder="131,072">
     </div>
     <div class="st-field">
       <label class="st-label" for="s-seed">Seed <output>empty = random</output></label>
@@ -1648,10 +1769,23 @@ function render(d) {
   }
 
   // header pill
+  const activeReading = (d.active_requests || []).filter(
+    r => r.state === "reading" && !r.cancel_requested
+  );
+  const activeReadDone = activeReading.reduce(
+    (sum, r) => sum + Number(r.read_done || 0), 0
+  );
+  const activeReadTotal = activeReading.reduce(
+    (sum, r) => sum + Number(r.read_total || 0), 0
+  );
+  const readingLabel = activeReading.length && activeReadTotal > 0
+    ? `Reading prompt · ${fmt(activeReadDone)} / ${fmt(activeReadTotal)} tokens · ${fmt(100 * activeReadDone / activeReadTotal, 1)}%`
+    : `Reading prompt · ${fmt(L.elapsed)}s`;
+
   if (switchingTo) setPill("queued", `Switching → ${switchingTo}…`);
   else if (!up.ok) setPill("error", "Model offline");
   else if (L.queued > 0) setPill("queued", `${L.queued} queued`);
-  else if (L.state === "reading") setPill("reading", `Reading prompt · ${fmt(L.elapsed)}s`);
+  else if (L.state === "reading") setPill("reading", readingLabel);
   else if (L.state === "generating") setPill("generating", `Generating · ${L.tok_s == null ? "…" : fmt(L.tok_s, 1) + " tok/s"}`);
   else setPill("idle", "Idle");
 
@@ -1664,7 +1798,22 @@ function render(d) {
   if (!up.ok) {
     label = "The engine is not answering"; detail = "starting (about 20 s), or stopped"; prog.dataset.tone = "danger"; busy = true;
   } else if (L.state === "reading") {
-    label = "Reading prompt"; detail = `${fmt(L.elapsed, 1)} s`; prog.dataset.tone = "info"; busy = true;
+    label = "Reading prompt";
+    const reading = (d.active_requests || []).filter(
+      r => r.state === "reading" && !r.cancel_requested
+    );
+    const readDone = reading.reduce((sum, r) => sum + Number(r.read_done || 0), 0);
+    const readTotal = reading.reduce((sum, r) => sum + Number(r.read_total || 0), 0);
+    prog.dataset.tone = "info";
+    if (reading.length && readTotal > 0) {
+      pct = Math.min(100, 100 * readDone / readTotal);
+      detail = `${fmt(readDone)} / ${fmt(readTotal)} tokens · ${fmt(pct, 1)}%` +
+        `${reading.length > 1 ? ` · ${reading.length} requests` : ""}` +
+        ` · ${fmt(L.elapsed, 1)} s`;
+    } else {
+      detail = `${fmt(L.elapsed, 1)} s`;
+      busy = true;
+    }
   } else if (L.state === "generating") {
     label = "Generating";
     detail = `${fmt(L.generated)}${L.max_tokens ? ` / ${fmt(L.max_tokens)}` : ""} tokens · ${L.tok_s == null ? "…" : fmt(L.tok_s, 1)} tok/s · ${fmt(L.elapsed)} s`;
@@ -1986,11 +2135,15 @@ function streamText(el, text) {
 // ---------------------------------------------------------------- Chat (from Strata, text only)
 // Qwen4-35B-A3B sampling card defaults: temperature 1.0, top-p 0.95, top-k 20, min-p 0; native thinking effort
 // levels are off | low | high | xhigh.
-const DEFAULTS = {thinking: "low", temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0, max: "", seed: "", show: true};
+const DEFAULTS = {thinking: "low", temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0, max: "131072", seed: "", show: true};
 let settings = {...DEFAULTS, ...store.get("sampling", {})};
+if (!settings.max || [16384, 65536].includes(Number(settings.max))) {
+  settings.max = "131072";
+  store.set("sampling", settings);
+}
 if (!settings.thinkingSet || !["off", "low", "high", "xhigh"].includes(settings.thinking)) settings.thinking = DEFAULTS.thinking;
-// Output limit when the field is empty: 65,536 (clamped to remaining context by the model server).
-const DEFAULT_MAX = 65536;
+// Output limit: 131,072 (clamped to remaining context by the model server).
+const DEFAULT_MAX = 131072;
 let messages = store.get("chat", []);
 let attachments = [];                 // {name, text}
 let busy = null;                      // {controller, msg}
@@ -2965,7 +3118,17 @@ let timer = null, failures = 0;
 function schedule(ms) { clearTimeout(timer); timer = setTimeout(tick, ms); }
 async function tick() {
   try {
-    const d = await (await fetch("/api/stats", {cache: "no-store"})).json();
+    const [statsResponse, requestsResponse] = await Promise.all([
+      fetch("/api/stats", {cache: "no-store"}),
+      fetch("/api/requests", {cache: "no-store"})
+    ]);
+    if (!statsResponse.ok) throw new Error("Stats unavailable");
+    const d = await statsResponse.json();
+    d.active_requests = [];
+    if (requestsResponse.ok) {
+      const active = await requestsResponse.json();
+      d.active_requests = active.requests || [];
+    }
     failures = 0;
     render(d);
     schedule(document.hidden ? 15000 : d.live && d.live.state !== "idle" ? 1000 : 2000);
@@ -3298,6 +3461,130 @@ tick();
   api.sync();
 })();
 </script>
+
+<div id="queue-scrim" hidden></div>
+<aside id="queue-drawer" hidden aria-label="Active requests">
+  <div class="queue-head">
+    <div><div class="card-title">Active requests</div><div class="muted small" id="queue-subtitle">Live request monitor</div></div>
+    <button type="button" class="st-btn st-btn--secondary" id="queue-close">Close</button>
+  </div>
+  <div class="queue-body" id="queue-list"><p class="muted small">Loading requests…</p></div>
+</aside>
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const drawer = $("queue-drawer"), scrim = $("queue-scrim");
+  const list = $("queue-list"), subtitle = $("queue-subtitle");
+  if (!drawer || !scrim || !list) return;
+
+  const esc = value => String(value ?? "").replace(/[&<>"']/g, c =>
+    ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+  const stateText = s => ({
+    waiting:"Waiting / starting",
+    reading:"Reading prompt",
+    starting:"Prompt read · starting generation",
+    generating:"Generating"
+  }[s] || s);
+
+  const open = () => {
+    drawer.hidden = false;
+    scrim.hidden = false;
+    refresh();
+  };
+  const close = () => {
+    drawer.hidden = true;
+    scrim.hidden = true;
+  };
+
+  const row = r => {
+    const progress = r.read_total > 0
+      ? Math.max(0, Math.min(100, 100 * r.read_done / r.read_total)) : 0;
+    const prompt = r.read_total > 0
+      ? `Prompt ${r.read_done.toLocaleString()} / ${r.read_total.toLocaleString()}`
+      : "Prompt progress unavailable";
+    const output = r.max_tokens != null
+      ? `${Number(r.generated || 0).toLocaleString()} / ${esc(r.max_tokens)} tokens (max)`
+      : `${Number(r.generated || 0).toLocaleString()} generated tokens`;
+    const cancel = r.cancel_requested
+      ? '<button class="st-btn st-btn--secondary" disabled>Cancel requested…</button>'
+      : `<button class="st-btn st-btn--danger" data-cancel="${r.rid}">Cancel request</button>`;
+    return `<article class="queue-item">
+      <div class="queue-item__top">
+        <span class="queue-state" data-state="${esc(r.state)}">${esc(stateText(r.state))}</span>
+        <span class="muted small">${Number(r.elapsed || 0).toFixed(1)}s elapsed</span>
+      </div>
+      <div class="queue-item__path">${esc(r.method || "POST")} ${esc(r.path)}</div>
+      ${r.read_total > 0 ? `<div class="queue-item__progress"><span style="width:${progress}%"></span></div>` : ""}
+      <div class="queue-item__meta">
+        <span><b>Prompt:</b> ${esc(prompt)}</span>
+        <span><b>Generated:</b> ${output}</span>
+      </div>
+      <div class="queue-item__actions">${cancel}</div>
+    </article>`;
+  };
+
+  async function refresh() {
+    try {
+      const response = await fetch("/api/requests", {cache:"no-store"});
+      if (!response.ok) throw new Error("Request list unavailable");
+      const data = await response.json();
+      const requests = (data.requests || []).filter(r => !r.cancel_requested);
+      subtitle.textContent = `${requests.length} active request${requests.length === 1 ? "" : "s"}`;
+      const openButton = $("queue-open");
+      if (openButton) openButton.textContent = `Requests (${requests.length})`;
+      list.innerHTML = requests.length
+        ? requests.map(row).join("")
+        : '<p class="muted small">No active requests.</p>';
+    } catch (e) {
+      list.innerHTML = '<p class="muted small">Could not load active requests.</p>';
+    }
+  }
+
+  async function cancel(rid, button) {
+    button.disabled = true;
+    button.textContent = "Cancelling…";
+    try {
+      const response = await fetch("/api/cancel", {
+        method:"POST",
+        headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({rid:Number(rid)})
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || "Cancel request failed");
+      button.textContent = "Cancel requested…";
+    } catch (e) {
+      button.disabled = false;
+      button.textContent = "Retry cancel";
+      button.title = e.message;
+    }
+    refresh();
+  }
+
+  const rowContainer = $("state-detail")?.parentElement;
+  if (rowContainer && !$("queue-open")) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.id = "queue-open";
+    button.className = "st-btn st-btn--secondary";
+    button.textContent = "Requests (0)";
+    button.addEventListener("click", open);
+    rowContainer.appendChild(button);
+  }
+
+  $("queue-close")?.addEventListener("click", close);
+  scrim.addEventListener("click", close);
+  list.addEventListener("click", event => {
+    const button = event.target.closest("[data-cancel]");
+    if (button) cancel(button.dataset.cancel, button);
+  });
+
+  setInterval(() => {
+    const monitor = $("view-monitor");
+    if (!drawer.hidden || (monitor && !monitor.hidden)) refresh();
+  }, 1500);
+})();
+</script>
+
 </body>
 </html>"""
 
